@@ -223,5 +223,5 @@ id_ed25519.*
 /.rae-profile-recovery-*
 /docs/agent-operator-policy.md
 
-# Local audit history; public limitations remain in ALPHA_KNOWN_ISSUES.md.
+# Local audit history
 /ALPHA_AUDIT_REPORT.md
