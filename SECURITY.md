@@ -1,5 +1,7 @@
 # Security Policy
 
+> **This repository is archived.** It no longer accepts issues, pull requests or security reports, and no fixes will be released. You are welcome to fork it; see [ARCHIVE.md](ARCHIVE.md).
+
 ## Reporting route
 
 Please report security issues privately before opening a public issue.

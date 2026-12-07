@@ -3,6 +3,10 @@
 Notable public changes to the RAE umbrella are recorded here. Component
 packages retain their own changelogs where applicable.
 
+## Archived - 2026-12-07
+
+- Archived. The repository is no longer maintained; see ARCHIVE.md.
+
 ## [0.1.0-alpha.1] - Unreleased
 
 ### Added

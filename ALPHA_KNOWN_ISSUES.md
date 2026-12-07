@@ -1,5 +1,7 @@
 # RAE alpha: known issues
 
+> Written for alpha testers before the repository was archived. The limitations below still apply; no fixes will follow.
+
 This alpha is for people working from a maintainer checkout. It covers
 autonomous code changes, the operator console, research experiments, the Ralph
 story loop and the experimental hosted platform. Below is what does not work

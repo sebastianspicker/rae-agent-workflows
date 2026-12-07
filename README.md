@@ -11,6 +11,8 @@
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/sebastianspicker/rae-agent-workflows/badge)](https://scorecard.dev/viewer/?uri=github.com/sebastianspicker/rae-agent-workflows)
 [![License: MIT](https://img.shields.io/github/license/sebastianspicker/rae-agent-workflows)](LICENSE)
 
+> **Archived research project.** This repository is no longer maintained and is provided "as is", without warranty or support. It was part of a research project on evaluating staged, evidence-oriented LLM agent workflows for repository changes. **Alternatives:** [Inspect AI](https://inspect.aisi.org.uk/), [SWE-bench](https://github.com/SWE-bench/SWE-bench), [OpenHands](https://github.com/OpenHands/OpenHands). See [Alternatives](#alternatives).
+
 RAE is a local-first toolkit for controlled repository changes. It combines
 versioned graph workflows, isolated Git worktrees, schema-validated artifacts,
 human checkpoints, verification gates, and durable local run evidence.
@@ -20,10 +22,11 @@ human checkpoints, verification gates, and durable local run evidence.
 <details>
 <summary>Status and limitations</summary>
 
-RAE is an independent experimental project for controlled repository automation and
-evidence-producing workflows. Developed independently alongside my main professional work. It is
-a source toolkit to inspect, adapt and test in isolated repositories, not a ready-to-use
-engineering service. APIs may change, and the hosted control plane remains experimental.
+Archived research project. RAE was part of a research project on evaluating staged,
+evidence-oriented LLM agent workflows for repository changes. It is no longer maintained and
+is provided "as is". It is a source toolkit to inspect, adapt and test in isolated
+repositories, not a ready-to-use engineering service. Review and test it before reuse;
+responsibility for adapting it lies with you.
 
 **Disclaimer.** Model output and passing verification gates do not establish that a generated
 change is correct, secure or suitable for release. Review the changes and their evidence before
@@ -288,6 +291,16 @@ npm run verify -- --release-candidate
 
 `--release-candidate` installs both lockfiles, cannot be combined with the skip
 options, and fails when the worktree has uncommitted changes.
+
+## Alternatives
+
+RAE is archived. These projects are maintained and cover related ground.
+
+| Project | What it is | Type | Link |
+|---|---|---|---|
+| Inspect AI | LLM evaluation framework by the UK AI Security Institute | open source | [inspect.aisi.org.uk](https://inspect.aisi.org.uk/) |
+| SWE-bench | Benchmark of real GitHub issue resolution | open source | [GitHub](https://github.com/SWE-bench/SWE-bench) |
+| OpenHands | AI coding agent platform | open source | [GitHub](https://github.com/OpenHands/OpenHands) |
 
 ## Support, security, and license
 
