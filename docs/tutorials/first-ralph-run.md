@@ -50,15 +50,18 @@ MODE=audit npm run rae -- ralph 1
 ```
 
 Runtime state and logs are kept under `packages/ralph/.runtime` when you run
-inside the RAE checkout and under `<repository>/.runtime/ralph` for another
-repository, so Ralph writes `.runtime/ralph/` and temporary directories into
-the target repository; set `RALPH_STATE_DIR` to choose another location inside
-it. Codex execution uses a positive
-deadline, a 15-second graceful shutdown, and bounded output (16 MiB raw output
-and 2 MiB final report). Try `MODE=fixing` only after reviewing the selected
-story and transaction boundary. If a fixing run is interrupted, `--doctor`
-lists its transaction journal; `--discard-transaction <journal-id>` discards
-it, and journals past the `prepared` state also require `--force`.
+inside the RAE checkout, and under `<repository>/.runtime/ralph` for another
+repository. Ralph therefore writes `.runtime/ralph/` and temporary directories
+into the target repository; set `RALPH_STATE_DIR` to choose another location
+inside it.
+
+Codex execution uses a positive deadline, a 15-second graceful shutdown, and
+bounded output (16 MiB raw output and 2 MiB final report).
+
+Try `MODE=fixing` only after reviewing the selected story and transaction
+boundary. If a fixing run is interrupted, `--doctor` lists its transaction
+journal; `--discard-transaction <journal-id>` discards it, and journals past the
+`prepared` state also require `--force`.
 
 ## 4. Run repository verification
 

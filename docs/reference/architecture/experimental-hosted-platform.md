@@ -60,8 +60,8 @@ network, identity, database, object-store, and operational controls.
 
 ## Evidence status
 
-See [Hosted API](../../how-to/hosted-api.md),
-[experimental deployment](../../how-to/deploy-experimental-platform.md).
+See the [Hosted API](../../how-to/hosted-api.md) and the
+[experimental deployment](../../how-to/deploy-experimental-platform.md) guides.
 
 ## Source note
 

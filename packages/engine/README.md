@@ -62,10 +62,12 @@ bounded repair loop. Design (with its `design-gate`) and planning (with its
 `verification` gate also sees the critics' findings. A workflow may set
 `budgets.max_wall_clock_seconds` and `budgets.max_provider_attempts`; the
 default sets 14400 and 96. Exceeding either, or exhausting a loop, ends the
-run as `repair-exhausted` with a recorded reason. Read nodes may run concurrently up to the configured
-limit. Shared command resources serialize, and a writer waits for readers
-before running alone. Every provider attempt uses a fresh session and must
-return a schema-valid node envelope.
+run as `repair-exhausted` with a recorded reason.
+
+Read nodes may run concurrently up to the configured limit. Shared command
+resources serialize, and a writer waits for readers before running alone. Every
+provider attempt uses a fresh session and must return a schema-valid node
+envelope.
 
 Workflow 2.0 and 2.1 runs may opt into `--context-mode bounded`. This snapshots
 a versioned context policy and limits task, node guidance, mapped item, and
@@ -98,13 +100,14 @@ files are never allowed.
 Git state is compared in three scopes: `full` (initial preflight, every ref
 except other runs' `refs/heads/pipeline/*`), `phase` (per provider phase;
 sensitive refs, HEAD, index and non-benign config) and `resume` (`phase`
-without refs). The
-[engine runbook](../../docs/how-to/engine-runbook.md) describes them.
+without refs). The [engine runbook](../../docs/how-to/engine-runbook.md)
+describes them.
+
 `RAE_STATE_HOME` relocates the runner-owned guard state; an invalid or
 group-writable location is rejected, not ignored. Run budgets
 (`budgets.max_wall_clock_seconds`, `budgets.max_provider_attempts`) end a run as
-`repair-exhausted` with the budget as reason. A SIGTERM or SIGINT to a worker
-aborts its provider and kills the provider process group.
+`repair-exhausted` with the budget as reason. A SIGTERM or SIGINT to a
+worker aborts its provider and kills the provider process group.
 
 The ten-stage v1 engine remains for existing v1 resumes and explicit
 `--legacy-linear` runs. Workflow 2.2 is a separate experimental local
@@ -137,8 +140,8 @@ resume.
 
 ## Experiments
 
-`rae experiment validate|plan|run|label|report|export|analyze|verify-evidence` compares run
-configurations (arms) over a frozen task suite. The pipeline is:
+`rae experiment validate|plan|run|label|report|export|analyze|verify-evidence`
+compares run configurations (arms) over a frozen task suite. The pipeline is:
 
 1. `run/experiment-contract.ts` loads and validates the suite and the
    experiment, and checks the pinned suite digest.
@@ -166,13 +169,17 @@ of raw evidence and evaluated source before verified workspace cleanup;
 Output goes to `.pipeline/experiments/<experiment-id>/` (or `--output`):
 `.rae-experiment`, `experiment.lock.json`, `trials/<trial_id>.json`,
 `work/<trial_id>/repository`, `logs/`, `report.json`, `report.md` and
-`export/`. Report v2 defaults to task-level inference, shows coverage and
+`export/`.
+
+Report v2 defaults to task-level inference, shows coverage and
 missing-outcome bounds, and withholds confirmatory verdicts for incomplete
 primary outcomes. Locks fingerprint fixture/configuration contents; resume
 preserves failures. `experiment analyze --bundle <export-dir>` regenerates
-the analysis offline. Trial records are authoritative; a report is reproducible from the
-records, the experiment file and the design seed. The data is under
-`experiments/` at the repository root. See [Run an
+the analysis offline.
+
+Trial records are authoritative; a report is reproducible from the records, the
+experiment file and the design seed. The data is under `experiments/` at the
+repository root. See [Run an
 experiment](../../docs/how-to/run-an-experiment.md) and the [contract
 reference](../../docs/reference/contracts/experiments-v1.md).
 

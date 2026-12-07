@@ -8,9 +8,10 @@ evidence_links: ../reference/claims/claims-ledger.md
 
 # Use the Experimental Hosted API
 
-This API is an experimental control-plane surface. The loopback operator's remote relay uses `/api/v1`; this hosted `/api/v2` API
-requires a translation adapter before those surfaces can interoperate. Local
-insecure authentication must remain loopback-only.
+This API is an experimental control-plane surface. The loopback operator's
+remote relay uses `/api/v1`; this hosted `/api/v2` API requires a translation
+adapter before those surfaces can interoperate. Local insecure authentication
+must remain loopback-only.
 
 ## Prerequisites
 
@@ -142,6 +143,13 @@ attempt, and node identities plus read/write access. The worker derives the
 workspace root, output paths, Codex model, reasoning effort, credentials, and
 MCP allowlist from its local map and matching profile snapshot.
 
+Provider schemas and result paths are staged in a private worker-owned directory
+outside every mapped project and temporary-directory write grant. Successful
+bounded output and events are published with no-clobber operations into the
+attempt directory. Cancellation awaits the owned process-group cleanup; uncertain
+containment is an execution failure. The staging directory is removed after the
+supervisor finishes, including failure paths.
+
 For the deployment boundary, see
 [Deploy the Experimental Platform](deploy-experimental-platform.md).
 
@@ -152,10 +160,3 @@ For the deployment boundary, see
 - [PaperBench](../reference/claims/bibliography.md#src-openai-paperbench)
 - [IEEE 1012](../reference/claims/bibliography.md#src-ieee-1012)
 - [Diataxis](../reference/claims/bibliography.md#src-diataxis)
-
-Provider schemas and result paths are staged in a private worker-owned directory
-outside every mapped project and temporary-directory write grant. Successful
-bounded output and events are published with no-clobber operations into the
-attempt directory. Cancellation awaits the owned process-group cleanup; uncertain
-containment is an execution failure. The staging directory is removed after the
-supervisor finishes, including failure paths.

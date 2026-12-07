@@ -11,47 +11,89 @@ is defined by the stylesheets under `static/css/`.
 A selected run opens with its status, run ID, task and provenance (branch,
 workflow and revision, worktree, start and update times), followed by a metrics
 strip: gates passed, projected artifacts, agent calls, input and output tokens
-and estimated cost. Below it, a telemetry column holds the phase and gate
-ledger, the evidence references with their recorded gate states, and the live
-event stream. An operator column beside it holds the lifecycle (task,
-checkpoint, execution and hand-off, drawn from recorded run state only; it does
-not estimate progress), the checkpoint decision and the run controls.
+and estimated cost.
+
+Below the strip are two columns:
+
+- The telemetry column holds the phase and gate ledger, the evidence references
+  with their recorded gate states, and the live event stream.
+- The operator column beside it holds the lifecycle (task, checkpoint,
+  execution and hand-off, drawn from recorded run state only; it does not
+  estimate progress), the checkpoint decision and the run controls.
+
 Interface text uses the system sans; recorded values such as IDs, references,
-digests, counts and timestamps use IBM Plex Mono. Approval saves its
-outcome and rationale. Resume is a separate action enabled by the server's
-current run controls. Draft rationale survives background updates to the same
-checkpoint. Start validates the task's 32 KiB UTF-8 limit before submission.
+digests, counts and timestamps use IBM Plex Mono.
+
+Approval saves its outcome and rationale. Resume is a separate action enabled by
+the server's current run controls. Draft rationale survives background updates
+to the same checkpoint. Start validates the task's 32 KiB UTF-8 limit before
+submission.
 
 Completed runs retain references for local report and worktree-diff inspection.
-Completion does not publish or release changes. Stop, Interrupt and Clean up
-are under **Run controls**; the complete revision-controlled workflow editor
-remains under **Workflow editor**. **All runs** exposes the
-catalogue, search, state filters (All, Active, Needs decision, Completed,
-Blocked) and new-run form; Blocked means a failure, while human holds are under
-Needs decision. `Cmd+K` on macOS or `Ctrl+K` elsewhere opens run search and
-focuses it. Copy controls copy displayed references without reading local
-files. At 1440 px and wider the catalogue stays beside the selected record.
+Completion does not publish or release changes.
+
+- Stop, Interrupt and Clean up are under **Run controls**.
+- The complete revision-controlled workflow editor remains under **Workflow
+  editor**.
+- **All runs** exposes the catalogue, search, state filters (All, Active, Needs
+  decision, Completed, Blocked) and new-run form; Blocked means a failure, while
+  human holds are under Needs decision.
+- `Cmd+K` on macOS or `Ctrl+K` elsewhere opens run search and focuses it.
+- Copy controls copy displayed references without reading local files.
+- At 1440 px and wider the catalogue stays beside the selected record.
 
 While the tab is visible the console re-reads run summaries every 10 seconds.
 A top-bar "N decisions pending" button filters the catalogue to runs waiting on
-a human decision, and the page title gains an `(N)` prefix. The connection pill
-reports the health of the catalogue refresh and the live event stream; the
-stream reconnects after the server's routine 15-second cycle silently and after
-errors with capped exponential backoff. Run controls are never disabled by
-event-log errors, and Stop and Interrupt stay available from the catalogue row
-while run details are loading or unavailable because the server validates them. Reject and Escalate
-ask for confirmation and show the rationale that will be saved. Errors stay on
-screen until dismissed; notices expire.
+a human decision, and the page title gains an `(N)` prefix.
+
+The connection pill reports the health of the catalogue refresh and the live
+event stream. The stream reconnects after the server's routine 15-second cycle
+silently and after errors with capped exponential backoff.
+
+Run controls are never disabled by event-log errors, and Stop and Interrupt stay
+available from the catalogue row while run details are loading or unavailable
+because the server validates them. Reject and Escalate ask for confirmation and
+show the rationale that will be saved. Errors stay on screen until dismissed;
+notices expire.
 
 Without a stored choice the theme follows the operating system live; the theme
 control stores a chosen light or dark preference when browser storage is
-available. Narrow windows stack telemetry before the decision. State is always given
-in text as well as colour.
+available. Narrow windows stack telemetry before the decision. State is always
+given in text as well as colour.
 
 The console self-hosts IBM Plex Mono, licensed under the SIL Open Font License,
-under `static/fonts/` with its licence. The server's content
-security policy allows same-origin fonts only (`font-src 'self'`); no asset is
-loaded from another origin.
+under `static/fonts/` with its licence. The server's content security policy
+allows same-origin fonts only (`font-src 'self'`); no asset is loaded from
+another origin.
+
+To run the console, start it with one or more canonical Git roots:
+
+```bash
+npm --workspace @rae/operator run build
+node apps/operator/dist/server.js \
+  --project /absolute/path/to/repository
+```
+
+The supported umbrella form is:
+
+```bash
+npm run rae -- operator serve --project /absolute/path/to/repository
+```
+
+Preload one or more server-owned execution profiles with repeatable
+`--execution-profile <file>` arguments. Profile paths and credentials stay on
+the server. The browser receives only sanitized IDs, routes, models, and
+readiness.
+
+The server prints one URL. Its 256-bit session token appears only in the URL
+fragment. The app removes the fragment from browser history and keeps the token
+in memory for bearer-authenticated API and event-stream requests.
+
+Ctrl+C (SIGINT) or SIGTERM stops accepting connections, closes the server and
+exits 0. Runs the console started are detached by design and keep running,
+unaffected by the console's exit; their pipes are not needed. Stop one with
+`npm run rae -- agent stop --project-root <workspace> --run-id <id>`, or use
+**Stop** in the console after restarting it.
 
 ## Static Pages demo
 
@@ -89,6 +131,12 @@ with the demo bootstrap, rewrites root-relative assets for a Pages subpath, and
 writes `.nojekyll`. Do not commit its generated output. The regular operator
 entry remains bearer-authenticated, same-origin, and loopback-only.
 
+## Verification
+
+```bash
+npm --workspace @rae/operator run build
+```
+
 ## Screenshots
 
 Sanitized layout captures use the maintained CSS and fixture data. They are not
@@ -97,35 +145,6 @@ evidence from a real run:
 ![Workflow editor desktop fixture](docs/screenshots/evidence-dossier-desktop.png)
 
 ![Workflow editor mobile fixture](docs/screenshots/evidence-dossier-mobile.png)
-
-Start it with one or more canonical Git roots:
-
-```bash
-npm --workspace @rae/operator run build
-node apps/operator/dist/server.js \
-  --project /absolute/path/to/repository
-```
-
-The supported umbrella form is:
-
-```bash
-npm run rae -- operator serve --project /absolute/path/to/repository
-```
-
-Preload one or more server-owned execution profiles with repeatable
-`--execution-profile <file>` arguments. Profile paths and credentials stay on
-the server. The browser receives only sanitized IDs, routes, models, and
-readiness.
-
-Ctrl+C (SIGINT) or SIGTERM stops accepting connections, closes the server and
-exits 0. Runs the console started are detached by design and keep running,
-unaffected by the console's exit; their pipes are not needed. Stop one with
-`npm run rae -- agent stop --project-root <workspace> --run-id <id>`, or use
-**Stop** in the console after restarting it.
-
-The server prints one URL. Its 256-bit session token appears only in the URL
-fragment. The app removes the fragment from browser history and keeps the token
-in memory for bearer-authenticated API and event-stream requests.
 
 ## Remote upstream mode
 
@@ -144,21 +163,23 @@ the ephemeral local URL and sends only its local session bearer. The server
 reads the upstream bearer token from `--token-file` for every forwarded request;
 it is never included in browser JavaScript, local API responses, or errors.
 
-`--remote-url` must be an origin-only HTTPS URL. Plain HTTP is rejected, including for
-loopback origins. The token file must be a regular file
-owned by the current user, with no group or world permissions; symlinks and
-unsafe files are rejected. Token rotation therefore takes effect on the next
-request without restarting the console.
+`--remote-url` must be an origin-only HTTPS URL. Plain HTTP is rejected,
+including for loopback origins. The token file must be a regular file owned by
+the current user, with no group or world permissions; symlinks and unsafe files
+are rejected. Token rotation therefore takes effect on the next request without
+restarting the console.
 
-Remote mode is a fixed API relay, not a general proxy. It rejects redirects and
-forwards only the `/api/v1` methods used by this console, including the listed
-run, event, control, and workflow-editor routes. Request bodies are limited to
-64 KiB and upstream responses to 1 MiB. Upstream responses must be
-`application/json`; the event stream route also accepts `application/x-ndjson`
-and `text/event-stream`. Any other content type is answered with 502, an
-unreachable upstream with 502 and an upstream timeout with 504. Streamed events
-honour local backpressure, and a stream that reaches the size limit ends with a
-`{"event":"stream_error","status":"size_limit"}` line.
+Remote mode is a fixed API relay, not a general proxy.
+
+- It rejects redirects and forwards only the `/api/v1` methods used by this
+  console, including the listed run, event, control, and workflow-editor routes.
+- Request bodies are limited to 64 KiB and upstream responses to 1 MiB.
+- Upstream responses must be `application/json`; the event stream route also
+  accepts `application/x-ndjson` and `text/event-stream`.
+- Any other content type is answered with 502, an unreachable upstream with 502
+  and an upstream timeout with 504.
+- Streamed events honour local backpressure, and a stream that reaches the size
+  limit ends with a `{"event":"stream_error","status":"size_limit"}` line.
 
 ## API
 
@@ -195,18 +216,23 @@ Anything else is rejected with `400`. It never accepts a profile path.
 
 At startup the server runs the engine's provider doctor once for the default
 provider (`codex`), after printing the URL, as a child process (30 s timeout) so
-requests and signals are not blocked while it runs. A failure logs one warning line to
-stderr and appears as `provider_health` (`{ provider, ok, detail? }`, `null`
-until probed) in the `GET /api/v1/projects` payload; the new-run dialog shows
-it. Startup never fails because of it. Interrupt and cleanup
-require `confirm_run_id` to exactly match the selected run. A checkpoint
-decision requires its opaque `checkpoint_id`, one of `approve`, `reject`, or `escalate`, and a
-non-empty `rationale`. An opaque `decision_id` is optional; the server
-generates one when it is omitted. The server
-records the actor as `rae-loopback-operator`.
+requests and signals are not blocked while it runs. A failure logs one warning
+line to stderr and appears as `provider_health` (`{ provider, ok, detail? }`,
+`null` until probed) in the `GET /api/v1/projects` payload; the new-run dialog
+shows it. Startup never fails because of it.
+
+Other request rules:
+
+- Interrupt and cleanup require `confirm_run_id` to exactly match the selected
+  run.
+- A checkpoint decision requires its opaque `checkpoint_id`, one of `approve`,
+  `reject`, or `escalate`, and a non-empty `rationale`. An opaque `decision_id`
+  is optional; the server generates one when it is omitted.
+- The server records the actor as `rae-loopback-operator`.
 
 The console never accepts in-place execution, command providers, environment
 overrides, raw trace access, forced cleanup, commit, push, or publish controls.
+
 Cleanup delegates to the pipeline's ownership- and dirty-state-validating
 worktree cleanup operation. It waits for that operation and returns `200` with
 `{ "accepted": true, "run_id": "…", "exit_code": 0 }`; a non-zero exit or the
@@ -244,31 +270,29 @@ Proposal creation is asynchronous. A request accepts only `task`, optional
 `base_revision`, and optional `execution_profile_id`; task text is limited to
 32 KiB and the in-memory queue holds at most 12 jobs, of which at most four run
 a provider at once. Job lookups are scoped to the project and workflow that
-created the job. The result is validated
-before it is returned to the editor. The proposal endpoint does not save a
-revision, activate a digest, or start a run.
+created the job. The result is validated before it is returned to the editor.
+The proposal endpoint does not save a revision, activate a digest, or start a
+run.
 
 Run projections include bounded graph health counts when a projection exists:
 availability, validation state, node and edge counts, stale-source count, and
 stale-memory and unresolved-conflict counts. The API does not expose raw graph
 records, absolute paths, prompts, provider metadata, or untrusted memory text.
 
-Only one process started by a server instance may be active at once. Interrupt
-signals that owned process group, records `interrupted` after it exits, and
-removes an autonomous lock only when its recorded PID matches the owned child.
-POSIX process groups cannot prove termination of a descendant that deliberately
-creates a new session, so interrupt responses expose `containment_uncertain`;
-inspect the workspace and provider activity before reusing an interrupted run.
-A repeated interrupt restarts the SIGTERM (10 s) and SIGKILL (20 s) escalation
-for the same process instead of adding a second set of timers. Start returns as
-soon as the new run directory is recorded, or reports an early engine exit
-within 2 seconds. Start defaults to checkpoints before both mutation and release.
+Only one process started by a server instance may be active at once.
 
-## Verification
+Interrupt signals that owned process group, records `interrupted` after it
+exits, and removes an autonomous lock only when its recorded PID matches the
+owned child. POSIX process groups cannot prove termination of a descendant that
+deliberately creates a new session, so interrupt responses expose
+`containment_uncertain`; inspect the workspace and provider activity before
+reusing an interrupted run. A repeated interrupt restarts the SIGTERM (10 s) and
+SIGKILL (20 s) escalation for the same process instead of adding a second set of
+timers.
 
-```bash
-npm --workspace @rae/operator run build
-```
+Start returns as soon as the new run directory is recorded, or reports an early
+engine exit within 2 seconds. Start defaults to checkpoints before both mutation
+and release.
 
 ## Summary discovery and event replay
 
@@ -283,16 +307,21 @@ further pages without discarding the selected run. Legacy runs whose only start
 timestamp is in their trace still read that trace to preserve ordering.
 
 The console loads selected-run details separately. Event pages use physical
-JSONL line cursors; incomplete appended lines wait for their newline, malformed
-committed lines fail closed, and replacement or rewritten prefixes invalidate
-the bounded sanitized cache. The 10,000-event limit still applies to the whole
-trace. Cached reads keep the guarded-workspace checks. The browser drains every
-historical page before subscribing. Reconnects resume from the last event
-cursor, and animation-frame batches append stable rows while
-retaining complete history, keyboard focus and expanded details. The static
-demo uses the same summary/detail and replay flow.
+JSONL line cursors:
 
-Run `node scripts/dist/benchmarks/operator.js` (after `npm run build`) for three repetitions of the
-100/1,000-run and 1,000/10,000-event workloads. It checks equivalent projections
-and reports elapsed milliseconds, RSS changes, bytes read and parse/read counts
-using disposable repositories. Timing is diagnostic, not a pass threshold.
+- Incomplete appended lines wait for their newline.
+- Malformed committed lines fail closed.
+- Replacement or rewritten prefixes invalidate the bounded sanitized cache.
+- The 10,000-event limit still applies to the whole trace.
+- Cached reads keep the guarded-workspace checks.
+
+The browser drains every historical page before subscribing. Reconnects resume
+from the last event cursor, and animation-frame batches append stable rows while
+retaining complete history, keyboard focus and expanded details. The static demo
+uses the same summary/detail and replay flow.
+
+Run `node scripts/dist/benchmarks/operator.js` (after `npm run build`) for three
+repetitions of the 100/1,000-run and 1,000/10,000-event workloads. It checks
+equivalent projections and reports elapsed milliseconds, RSS changes, bytes read
+and parse/read counts using disposable repositories. Timing is diagnostic, not a
+pass threshold.

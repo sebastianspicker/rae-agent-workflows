@@ -4,6 +4,9 @@ This package owns RAE's immutable, versioned JSON Schemas. Existing schema
 files are compatibility protocols: change semantics by adding a new schema
 version, not by silently repurposing a published version.
 
+The engine resolves these files through its contract catalog. Applications
+must not duplicate or patch them.
+
 Workflow schemas 2.0.0 and 2.1.0 gained the optional run-level budgets
 `budgets.max_wall_clock_seconds` (integer, at least 60) and
 `budgets.max_provider_attempts` (integer, at least 1). The change is additive:
@@ -18,9 +21,6 @@ data-only edge that never enables its target. The change is additive: stored
 workflows stay valid, and no new schema version was added. Engines built before
 the change reject workflows that use it. The authoring rules that a context edge
 carries no `condition` and comes from an upstream node live in `validateWorkflow`.
-
-The engine resolves these files through its contract catalog. Applications
-must not duplicate or patch them.
 
 Experiment report v2 adds independent analysis units, per-arm coverage,
 per-task results and exact-record/input digests. Report v1 remains immutable

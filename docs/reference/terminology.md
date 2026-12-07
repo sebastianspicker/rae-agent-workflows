@@ -21,7 +21,8 @@ evidence_links: claims/claims-ledger.md
 - `benchmark`
   A versioned task family with defined splits, scoring, and result reporting.
 - `benchmark card`
-  Metadata record for a benchmark family and its publication constraints.
+  Benchmark-family sense: metadata record for a benchmark family and its
+  publication constraints. Not the experiment report of the same name below.
 - `run card`
   Metadata record for one benchmark execution.
 - `judge`
@@ -64,7 +65,7 @@ evidence_links: claims/claims-ledger.md
   The immutable JSON outcome of a trial: run identity, outcome, measurements
   and evidence references. Failure-layer labels may be appended.
 - `benchmark card`
-  The generated report of an experiment: suite, hypothesis, arms, estimates,
+  Experiment sense: the generated report of an experiment (`report.md`): suite, hypothesis, arms, estimates,
   provenance, limitations and reproduction commands. It is derived from trial
   records.
 - `preregistration digest`

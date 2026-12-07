@@ -19,24 +19,32 @@ Set `RAE_PLATFORM_CONFIG` to a TOML file. A database URL alone is not enough:
 the loader also requires either an `[oidc]` section or, for a local experiment
 only, `platform.development = true` with `platform.allowInsecureAuth = true`
 (which in turn requires a literal loopback `server.host` and
-`server.publicBaseUrl`). Without `platform.allowInsecureHttp`,
-`server.publicBaseUrl` must be an `https://` URL, and with `[oidc]` the
-`database.url` must use `sslmode=verify-full`. Set `platform.development = true`
-before enabling `platform.allowInsecureAuth` or `platform.allowInsecureHttp`.
+`server.publicBaseUrl`).
+
+- Without `platform.allowInsecureHttp`, `server.publicBaseUrl` must be an
+  `https://` URL.
+- With `[oidc]`, the `database.url` must use `sslmode=verify-full`.
+- Set `platform.development = true` before enabling `platform.allowInsecureAuth`
+  or `platform.allowInsecureHttp`.
+
 `apps/platform/dev/platform.hosted.example.toml` is a commented hosted example
 (OIDC, HTTPS, verified database TLS, optional storage);
-`apps/platform/dev/platform.toml` is the loopback development configuration. The checked-in
-Compose file publishes only PostgreSQL and MinIO on loopback. The anonymous
-development control process runs on the host and binds its own loopback
-interface; it is intentionally not exposed from a container.
+`apps/platform/dev/platform.toml` is the loopback development configuration. The
+checked-in Compose file publishes only PostgreSQL and MinIO on loopback. The
+anonymous development control process runs on the host and binds its own
+loopback interface; it is intentionally not exposed from a container.
 
 For any hosted experiment, omit `allowInsecureAuth` and configure `oidc` with
 an exact issuer, audience, JWKS URL, and allowed asymmetric JWS algorithms. Put
-the service behind HTTPS. Set `oidc.tokenType` (for example `"at+jwt"`) only if
-your issuer emits that JWT `typ` header and you want it enforced; when unset the
-`typ` header is not checked, which suits issuers that send `typ: JWT`; tokens
-carrying `nonce` or `at_hash` claims (ID tokens) are then rejected. Set
-`oidc.audience` to a dedicated API identifier, not an application `client_id`.
+the service behind HTTPS.
+
+- Set `oidc.tokenType` (for example `"at+jwt"`) only if your issuer emits that
+  JWT `typ` header and you want it enforced. When unset, the `typ` header is not
+  checked, which suits issuers that send `typ: JWT`; tokens carrying `nonce` or
+  `at_hash` claims (ID tokens) are then rejected.
+- Set `oidc.audience` to a dedicated API identifier, not an application
+  `client_id`.
+
 If artifacts are needed, configure an S3-compatible bucket, region, optional
 endpoint, and optional path-style addressing. The bucket must have object
 versioning `Enabled`: verification pins the object version it read, so uploads
@@ -88,12 +96,19 @@ loopback-published dependencies:
 docker compose -f compose.yaml up -d postgres minio minio-init
 ```
 
-Run migrations and the control process on the host with the checked-in
-loopback-only configuration:
+Run migrations, diagnostics and the control process on the host with the
+checked-in loopback-only configuration. The control process's S3 client uses the
+default AWS credential chain, so export the same MinIO credentials as
+`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`; without them artifact
+operations and the storage check in `doctor` fail:
 
 ```bash
-RAE_PLATFORM_CONFIG="$PWD/dev/platform.toml" npm run control -- migrate
-RAE_PLATFORM_CONFIG="$PWD/dev/platform.toml" npm run control -- serve
+export RAE_PLATFORM_CONFIG="$PWD/dev/platform.toml"
+export AWS_ACCESS_KEY_ID="$RAE_DEV_MINIO_ACCESS_KEY"
+export AWS_SECRET_ACCESS_KEY="$RAE_DEV_MINIO_SECRET_KEY"
+npm run control -- migrate
+npm run control -- doctor
+npm run control -- serve
 ```
 
 The control process never applies migrations automatically. Verify that all

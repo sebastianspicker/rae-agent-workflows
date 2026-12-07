@@ -34,8 +34,8 @@ general.
   calibrated
 - dossier coverage now exists for the core science claims, but not yet for the
   entire repository corpus
-- the seven-source rule is locked, yet much of the operational corpus still
-  needs its companion source packets in later tranches
+- much of the operational corpus still needs its companion source packets in
+  later tranches
 
 ## Practical implication
 

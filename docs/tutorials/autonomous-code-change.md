@@ -72,14 +72,16 @@ sed -n '1,240p' "/path/from-the-report-output"
 
 The run report lists one row per node envelope of the workflow, the actual
 changed files, documentation status, and residual release conditions. (A
-`--legacy-linear` run reports its ten phase gates instead.) The plan must
-explicitly decide whether documentation is required and name its owned paths.
-In graph mode the report only states whether the documentation paths changed;
-only the legacy pipeline blocks the build gate when a required path does not
-change. RAE exposes no commit, push,
-publish, or deploy action, and supported Codex runs reject protected Git-state
-changes after every phase. A completed run therefore ends in
-`implemented-awaiting-human-release-review`.
+`--legacy-linear` run reports its ten phase gates instead.)
+
+The plan must explicitly decide whether documentation is required and name its
+owned paths. In graph mode the report only states whether the documentation
+paths changed; only the legacy pipeline blocks the build gate when a required
+path does not change.
+
+RAE exposes no commit, push, publish, or deploy action, and supported Codex
+runs reject protected Git-state changes after every phase. A completed run
+therefore ends in `implemented-awaiting-human-release-review`.
 
 Graph retrieval is explicitly optional. `--graph-memory read` adds bounded,
 source-backed repository and admitted memory context. `read-write` also records
@@ -106,13 +108,16 @@ npm run rae -- operator serve --project /path/to/target-repo
 
 Open the printed loopback URL. The session token stays in browser memory, and
 the console receives only projected operator events rather than raw provider
-traces. A checkpoint approval requires a rationale; reject and escalate are
-terminal for that checkpoint. Stop is applied at a phase boundary. Interrupt is
-available only for the exact process started by that console and records a
-durable interrupted state before resume. Its response also reports
-`containment_uncertain`: a POSIX process group cannot prove that a deliberately
-detached descendant stopped, so inspect provider activity and the worktree
-before resuming.
+traces.
+
+- A checkpoint approval requires a rationale; reject and escalate are terminal
+  for that checkpoint.
+- Stop is applied at a phase boundary.
+- Interrupt is available only for the exact process started by that console and
+  records a durable interrupted state before resume. Its response also reports
+  `containment_uncertain`: a POSIX process group cannot prove that a
+  deliberately detached descendant stopped, so inspect provider activity and
+  the worktree before resuming.
 
 In a terminal, the first Ctrl-C (SIGINT) or SIGTERM during a graph-native
 `agent run` or `agent resume` requests the same stop as `agent stop`: the
@@ -150,15 +155,18 @@ Verification is bound to the plan, not executed by the engine. The plan lists
 the commands to run in `verification_commands`. A Codex writer must show
 provider-reported, exit-0 evidence from the workspace root for every entry. The
 engine never runs these commands itself; the critics judge the remaining
-evidence. A writer that reports a blocking finding does not stop the run: the
-default workflow passes the build envelope to `diagnose` over a `context` edge,
-and its guidance tells diagnosis to treat those findings as blocking until the
-current round's critic evidence shows them resolved. Whether a repair follows
-depends on the diagnostician's output; the engine does not enforce it. In
-workflows where a writer feeds neither a gate nor a judge, its findings are not
-acted on. Either way, the run report lists every blocking finding in a writer's
-latest envelope under "Writer-reported blocking findings", the deterministic
-record the release review sees.
+evidence.
+
+A writer that reports a blocking finding does not stop the run. The default
+workflow passes the build envelope to `diagnose` over a `context` edge, and its
+guidance tells diagnosis to treat those findings as blocking until the current
+round's critic evidence shows them resolved. Whether a repair follows depends on
+the diagnostician's output; the engine does not enforce it. In workflows where
+a writer feeds neither a gate nor a judge, its findings are not acted on.
+
+Either way, the run report lists every blocking finding in a writer's latest
+envelope under "Writer-reported blocking findings", the deterministic record the
+release review sees.
 
 Only one autonomous process may own a run at a time. A concurrent `resume`
 fails against `.pipeline/runs/<run-id>/autonomous.lock`. After a host crash,

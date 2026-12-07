@@ -21,7 +21,7 @@ evidence_links: ../reference/claims/evidence-index.md
 - ad hoc chat summaries
 - memory of older runs without preserved artifacts
 - public leaderboard numbers without supporting context
-- blogspam or listicles added only to satisfy a source quota
+- blogspam or listicles added only to pad the source list
 - tangential citations that do not actually support the surrounding statement
 
 ## Policy
@@ -32,9 +32,9 @@ stronger external grounding.
 
 ## Option B interpretation rule
 
-The locked implementation contract requires at least seven real external sources
-for every page under `docs/`. That quota does not change what counts as the
-source of truth for implementation details:
+The documentation policy sets no minimum external source count. External
+sources do not change what counts as the source of truth for implementation
+details:
 
 - command truth still belongs to code, schemas, and package-local docs
 - external sources should explain method, limits, human factors, verification,

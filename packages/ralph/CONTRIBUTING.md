@@ -37,9 +37,7 @@ On push and pull requests, GitHub Actions runs the repository verification gate.
 
 ## Verification Requirements
 
-Before opening a PR:
-
-Run the compiled TypeScript checks before opening a PR:
+Before opening a PR, run the compiled TypeScript checks:
 
 ```bash
 npm run typecheck

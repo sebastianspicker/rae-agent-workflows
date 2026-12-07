@@ -26,9 +26,9 @@ evidence_links: ../reference/claims/bibliography.md
   Cite the owning code, schema, contract, or package-local documentation that is
   the source of truth.
 - implementation/reference statements under Option B
-  Preserve the local source of truth and add a source note or companion packet
-  with at least seven relevant external sources that justify the broader method,
-  documentation, verification, or human-factors framing.
+  Preserve the local source of truth and, where the page makes a broader method,
+  documentation, verification, or human-factors claim, add a source note or
+  companion packet with the external sources that justify it.
 - external literature claims
   Cite the primary publication or official documentation via a stable
   bibliography anchor.
@@ -40,7 +40,7 @@ evidence_links: ../reference/claims/bibliography.md
 
 - scientific claims
 - external methodological guidance
-- article-level source notes needed to satisfy the locked seven-source quota
+- article-level source notes that justify a broader method or framing claim
 
 ## Preferred source order
 
@@ -48,9 +48,10 @@ evidence_links: ../reference/claims/bibliography.md
 2. official documentation and primary publications for external guidance
 3. editorial summaries only when the stronger sources are unavailable
 
-## Article quota rule
+## External sources per article
 
-- every article in `docs/` must cite at least seven real external sources
+- research pages, science pages, and claim dossiers cite the external sources their
+  argument depends on; there is no minimum source count
 - those sources should be chosen to match the page function: foundational theory
   for science pages, methods literature for research pages, and standards or
   durable process literature for operational and governance pages

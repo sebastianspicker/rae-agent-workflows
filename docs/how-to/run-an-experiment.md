@@ -86,20 +86,25 @@ npm run rae -- experiment plan --experiment experiments/clm-007-context-mode.exp
 directory and prints the trial table: sequence, trial id, arm and task. Arms
 are interleaved within each task, and the task order is shuffled per repetition
 from the design seed, so the table is the same every time. `--output <dir>`
-selects another directory. The v3 lock also fingerprints every selected local
-repository tree (paths, contents, executable bits) and every arm's workflow,
-policy and execution profile, including default workflow/policy files. Git
-repositories retain their full commit pin. Planning rejects symlinks and
-non-regular fixture entries, trees over 20,000 entries or 256 MiB. Only `.git`
-metadata is excluded; caches and ignored files are inputs too. Keep fixtures
-minimal.
+selects another directory.
 
-Execution rechecks these fingerprints before each trial and after it. An
-input change stops execution; a post-launch change retains a `collect-failed`
-record before stopping. This detects drift; it is not an atomic filesystem
-snapshot. Avoid editing inputs while experiments run. V1 and v2 locks can still be
-reported/exported, but cannot be resumed because they lack the current execution
-journal guarantees; start a new output directory. Do not copy old records into the new run.
+The v3 lock also fingerprints every selected local repository tree (paths,
+contents, executable bits) and every arm's workflow, policy and execution
+profile, including default workflow/policy files. Git repositories retain their
+full commit pin.
+
+Planning rejects symlinks and non-regular fixture entries, trees over 20,000
+entries or 256 MiB. Only `.git` metadata is excluded; caches and ignored files
+are inputs too. Keep fixtures minimal.
+
+Execution rechecks these fingerprints before each trial and after it. An input
+change stops execution; a post-launch change retains a `collect-failed` record
+before stopping. This detects drift; it is not an atomic filesystem snapshot.
+Avoid editing inputs while experiments run.
+
+V1 and v2 locks can still be reported/exported, but cannot be resumed because
+they lack the current execution journal guarantees; start a new output
+directory. Do not copy old records into the new run.
 
 ## Run
 
@@ -124,29 +129,32 @@ For each planned trial the runner:
    `trials/<trial_id>.json`, logs, and a completion receipt binding the outcome.
 
 Each trial prints one line: `trial <id> <status> pass=<true|false|null>
-<wall_clock_ms>ms`. The command exits 2 if it encounters any retained or newly executed failed
-trial or stops for interruption/budget limits, and 0 otherwise; contract or
-input-drift errors exit 1. A measured task failure with valid evidence is a
-completed trial with `pass: false`. The exception is a run that ended `blocked`
-with no passed agent or map node envelope, which is what bad authentication, a
-wrong model or a missing provider produce. It is an infrastructure failure,
-recorded as `launch-failed` with `run.status` `blocked (exit <code>)` and the
-run's error text. The rule is exactly that classification, so invalid model
-output, a node timeout or a sandbox violation in the first agent node also
-lands in `launch-failed`. The report counts every `launch-failed` trial as a
-missing outcome (attrition), never as `pass: false`; such model-caused
-failures therefore widen the pass-rate bounds instead of lowering the observed
-pass rate. Later failures, after some node envelope passed, stay measured.
-Missing or interrupted evaluators produce
+<wall_clock_ms>ms`. The command exits 2 if it encounters any retained or newly
+executed failed trial or stops for interruption/budget limits, and 0 otherwise;
+contract or input-drift errors exit 1.
+
+A measured task failure with valid evidence is a completed trial with
+`pass: false`. The exception is a run that ended `blocked` with no passed agent
+or map node envelope, which is what bad authentication, a wrong model or a
+missing provider produce. It is an infrastructure failure, recorded as
+`launch-failed` with `run.status` `blocked (exit <code>)` and the run's error
+text. The rule is exactly that classification, so invalid model output, a node
+timeout or a sandbox violation in the first agent node also lands in
+`launch-failed`.
+
+The report counts every `launch-failed` trial as a missing outcome (attrition),
+never as `pass: false`; such model-caused failures therefore widen the pass-rate
+bounds instead of lowering the observed pass rate. Later failures, after some
+node envelope passed, stay measured. Missing or interrupted evaluators produce
 `collect-failed` with unknown acceptance, preserving any measured usage.
 
 Things to know:
 
-- **Resume.** Run the same command again. Trials with records of
-  any status are retained and skipped, including launch and collection failures.
-  Resume executes only missing trials. To study retries, preregister another
-  repetition or a new experiment revision/output; never replace the first
-  outcome. Only one runner may own an output directory at a time.
+- **Resume.** Run the same command again. Trials with records of any status are
+  retained and skipped, including launch and collection failures. Resume
+  executes only missing trials. To study retries, preregister another repetition
+  or a new experiment revision/output; never replace the first outcome. Only one
+  runner may own an output directory at a time.
 - **Retry after failures.** Failed records are permanent by design, so a
   recorded `launch-failed` or `collect-failed` trial is never rerun. To fix the
   cause (for example replace the placeholder model and bump the experiment
@@ -327,13 +335,6 @@ A verdict changes a claim only through the evidence index and the ledger.
 - [Umbrella CLI](../reference/cli/umbrella.md)
 - [Claims ledger](../reference/claims/claims-ledger.md)
 
-## Source note
-
-- [Pineau reproducibility report](../reference/claims/bibliography.md#src-pineau-reproducibility)
-- [Datasheets](../reference/claims/bibliography.md#src-datasheets)
-- [OpenAI evals guidance](../reference/claims/bibliography.md#src-openai-evals)
-
-
 ## Reproduce the analysis offline
 
 The default `export --format all` also writes `analysis.json` (report v2),
@@ -351,9 +352,11 @@ This validates the design, suite, schedule, input manifest and record digests,
 then writes `report.json` and `report.md` in the bundle. Add `--json` for the
 report on stdout. It needs the same RAE implementation, but no provider,
 credentials, original fixture directories or arm files. The historical
-analysis timestamp and reproduction commands are preserved. The versioned `analysis.implementation` identifier must match for offline replay;
-a mismatch requires the original implementation. Keep the RAE source revision
-and Node version with published results.
+analysis timestamp and reproduction commands are preserved.
+
+The versioned `analysis.implementation` identifier must match for offline
+replay; a mismatch requires the original implementation. Keep the RAE source
+revision and Node version with published results.
 
 This is an **analysis bundle**, not a complete execution archive: referenced
 worktrees, logs, repository content and external provider implementations are
@@ -370,3 +373,9 @@ The verdict is withheld if any arm has unknown primary outcomes or the plan
 truncates the full design. Partial comparisons remain exploratory. One shared
 Holm family covers every reported arm/metric comparison; intervals are
 pointwise. Do not stop collection when a displayed p-value first looks good.
+
+## Source note
+
+- [Pineau reproducibility report](../reference/claims/bibliography.md#src-pineau-reproducibility)
+- [Datasheets](../reference/claims/bibliography.md#src-datasheets)
+- [OpenAI evals guidance](../reference/claims/bibliography.md#src-openai-evals)

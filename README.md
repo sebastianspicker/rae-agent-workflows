@@ -80,11 +80,16 @@ The command surface prints the supported entry points and their arguments:
 ![RAE umbrella CLI command map](docs/assets/screenshots/rae-cli.svg)
 
 The agent help surface shows the sandbox and provider boundaries and the
-`--checkpoint-policy` modes. `agent run` defaults to `before-mutation`, which
-pauses for a human decision before the first writer; `before-mutation-and-ship`
-also pauses at the release checkpoint before completion, and `none` never
-pauses. Runs started from the operator console use `before-mutation-and-ship`.
-The capture is regenerated from the CLI and may lag the current help text:
+`--checkpoint-policy` modes:
+
+- `before-mutation`: the `agent run` default; pauses for a human decision before
+  the first writer.
+- `before-mutation-and-ship`: also pauses at the release checkpoint before
+  completion.
+- `none`: never pauses.
+
+Runs started from the operator console use `before-mutation-and-ship`. The
+capture is regenerated from the CLI and may lag the current help text:
 
 ![RAE autonomous agent safety defaults](docs/assets/screenshots/rae-agent-safety.svg)
 
@@ -252,20 +257,23 @@ npm run verify -- --skip-install --skip-tests
 
 The command builds the source, checks maintained TypeScript and documentation,
 and exercises the runtime entry points. Test sources and fixtures are private,
-gitignored local files; omit `--skip-tests` in a maintainer checkout containing them. Add
-`--skip-build` to reuse an existing build. `npm run build` covers root
+gitignored local files; omit `--skip-tests` in a maintainer checkout containing
+them. Add `--skip-build` to reuse an existing build. `npm run build` covers root
 workspaces; build the platform separately with `npm run build:platform`.
 
-The command ends with a verdict line. `VERDICT: PASS` means every step ran and
-passed. `VERDICT: PARTIAL` means the steps that ran passed but some were
-skipped: the platform steps when `apps/platform/node_modules` is absent, or the
-documentation build with `--skip-docs`, or private tests with `--skip-tests`.
-Public CI uses `--skip-tests`. `VERDICT: FAIL` is followed by the
-command that failed.
+The command ends with a verdict line:
 
-With the private local tests present, `npm test` runs every workspace suite sequentially. When the platform is not
-installed it prints `SKIPPED apps/platform: …` instead of failing. Individual
-suites are `test:engine`, `test:operator`, `test:platform`, `test:ralph`,
+- `VERDICT: PASS` means every step ran and passed.
+- `VERDICT: PARTIAL` means the steps that ran passed but some were skipped: the
+  platform steps when `apps/platform/node_modules` is absent, or the
+  documentation build with `--skip-docs`, or private tests with `--skip-tests`.
+  Public CI uses `--skip-tests`.
+- `VERDICT: FAIL` is followed by the command that failed.
+
+With the private local tests present, `npm test` runs every workspace suite
+sequentially. When the platform is not installed it prints
+`SKIPPED apps/platform: …` instead of failing. Individual suites are
+`test:engine`, `test:operator`, `test:platform`, `test:ralph`,
 `test:agent-profiles`, `test:coauthor-trailer-cleaner`,
 `test:repository-tools`, `test:dev-tools`, and `test:fs-bridge`. Narrower
 gates are `npm run check:architecture`, `npm run check:docs`,

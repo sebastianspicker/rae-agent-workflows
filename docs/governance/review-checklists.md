@@ -19,7 +19,7 @@ evidence_links: release-criteria.md
   declares a local deviation explicitly
 - formulas render correctly and match the surrounding prose
 - citations resolve to the bibliography or the owning internal source surface
-- the page includes at least seven relevant external sources
+- the external sources the page's argument depends on are cited, and none are decorative
 - claims are not stronger than the supporting evidence
 - uncertainty and interpretation limits are explicit where evidence is partial
 - outdated statements are corrected or downgraded
