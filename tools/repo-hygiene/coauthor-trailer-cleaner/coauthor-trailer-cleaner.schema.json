@@ -14,7 +14,7 @@
           "type": "boolean"
         },
         "noPush": {
-          "description": "Rewrite history locally without pushing to remote",
+          "description": "Rewrite history locally without pushing to remote; false also permits pushing with --apply, without --push",
           "type": "boolean"
         },
         "deleteRecoveryBranch": {

@@ -1,14 +1,24 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="900" height="430" viewBox="0 0 900 430" role="img" aria-labelledby="title desc">
-  <title id="title">RAE conditional routing and diverse-lens quorum</title>
-  <desc id="desc">A router selects bounded specialist paths whose independent results enter a three-of-four quorum before verification.</desc>
-  <rect width="900" height="430" rx="24" fill="#f5f8f7"/>
-  <g font-family="sans-serif" fill="#17324d"><text x="48" y="52" font-size="27" font-weight="700">Route, inspect, verify</text>
-    <polygon points="150,185 215,130 280,185 215,240" fill="#fff4dc" stroke="#a05a00" stroke-width="3"/><text x="181" y="191" font-size="16">Route</text>
-    <g fill="#fff" stroke="#17324d" stroke-width="2"><rect x="360" y="72" width="170" height="48" rx="8"/><rect x="360" y="136" width="170" height="48" rx="8"/><rect x="360" y="200" width="170" height="48" rx="8"/><rect x="360" y="264" width="170" height="48" rx="8"/></g>
-    <g font-size="15"><text x="395" y="102">Contract lens</text><text x="404" y="166">Safety lens</text><text x="392" y="230">Testing lens</text><text x="395" y="294">Scope lens</text></g>
-    <g stroke="#a05a00" stroke-width="3" stroke-dasharray="8 5"><path d="M280 185 L360 96"/><path d="M280 185 L360 160"/><path d="M280 185 L360 224"/><path d="M280 185 L360 288"/></g>
-    <polygon points="650,185 712,130 774,185 712,240" fill="#e7f3f6" stroke="#087c82" stroke-width="3"/><text x="675" y="181" font-size="15">3 of 4</text><text x="679" y="201" font-size="15">quorum</text>
-    <g stroke="#087c82" stroke-width="3"><path d="M530 96 L650 170"/><path d="M530 160 L650 181"/><path d="M530 224 L650 193"/><path d="M530 288 L650 205"/></g>
-    <text x="150" y="370" font-size="16">Conditional edges choose work. Quorum edges define evidence sufficiency.</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="910" height="420" viewBox="0 0 910 420" role="img" aria-labelledby="title desc">
+  <title id="title">Conditional routing into a three-of-four quorum</title>
+  <desc id="desc">A route node selects four independent reviewers: contracts, safety, tests and scope. Their results enter a quorum that needs three passes but waits for all four. The gate then evaluates every finding.</desc>
+  <rect width="910" height="420" fill="#ffffff"/>
+  <g font-family="'Atkinson Hyperlegible Next',ui-sans-serif,system-ui,sans-serif">
+    <rect x="40" y="166" width="120" height="56" rx="6" fill="#f1f3f5" stroke="#0f1316" stroke-width="2"/><text x="100.0" y="199.5" font-size="16" font-weight="600" fill="#0f1316" text-anchor="middle">Route</text>
+    <rect x="270" y="30" width="170" height="52" rx="6" fill="#ffffff" stroke="#0f1316" stroke-width="2"/><text x="355.0" y="61.5" font-size="16" font-weight="600" fill="#0f1316" text-anchor="middle">Contracts</text>
+    <path d="M160 194L263.1 64.6" stroke="#0f1316" stroke-width="2.5" stroke-dasharray="10 6" fill="none"/><path d="M270 56L258.8 61.2L267.4 68.0z" fill="#0f1316"/>
+    <path d="M440 56L552.8 185.7" stroke="#1d4ed8" stroke-width="2.5" fill="none"/><path d="M560 194L556.9 182.1L548.6 189.3z" fill="#1d4ed8"/>
+    <rect x="270" y="114" width="170" height="52" rx="6" fill="#ffffff" stroke="#0f1316" stroke-width="2"/><text x="355.0" y="145.5" font-size="16" font-weight="600" fill="#0f1316" text-anchor="middle">Safety</text>
+    <path d="M160 194L260.1 144.8" stroke="#0f1316" stroke-width="2.5" stroke-dasharray="10 6" fill="none"/><path d="M270 140L257.7 139.9L262.5 149.8z" fill="#0f1316"/>
+    <path d="M440 140L550.0 189.5" stroke="#1d4ed8" stroke-width="2.5" fill="none"/><path d="M560 194L552.2 184.5L547.7 194.5z" fill="#1d4ed8"/>
+    <rect x="270" y="198" width="170" height="52" rx="6" fill="#ffffff" stroke="#0f1316" stroke-width="2"/><text x="355.0" y="229.5" font-size="16" font-weight="600" fill="#0f1316" text-anchor="middle">Tests</text>
+    <path d="M160 194L259.4 221.1" stroke="#0f1316" stroke-width="2.5" stroke-dasharray="10 6" fill="none"/><path d="M270 224L260.8 215.8L257.9 226.4z" fill="#0f1316"/>
+    <path d="M440 224L549.3 196.7" stroke="#1d4ed8" stroke-width="2.5" fill="none"/><path d="M560 194L548.0 191.3L550.7 202.0z" fill="#1d4ed8"/>
+    <rect x="270" y="282" width="170" height="52" rx="6" fill="#ffffff" stroke="#0f1316" stroke-width="2"/><text x="355.0" y="313.5" font-size="16" font-weight="600" fill="#0f1316" text-anchor="middle">Scope</text>
+    <path d="M160 194L262.4 300.1" stroke="#0f1316" stroke-width="2.5" stroke-dasharray="10 6" fill="none"/><path d="M270 308L266.3 296.3L258.4 303.9z" fill="#0f1316"/>
+    <path d="M440 308L552.0 201.6" stroke="#1d4ed8" stroke-width="2.5" fill="none"/><path d="M560 194L548.2 197.6L555.8 205.6z" fill="#1d4ed8"/>
+    <rect x="560" y="160" width="130" height="68" rx="6" fill="#ffffff" stroke="#0f1316" stroke-width="2"/><text x="625.0" y="189.5" font-size="16" font-weight="600" fill="#0f1316" text-anchor="middle">Quorum</text><text x="625.0" y="209.5" font-size="16" font-weight="400" fill="#4b555d" text-anchor="middle">3 of 4 pass</text>
+    <path d="M690 194L749.0 194.0" stroke="#0f1316" stroke-width="2.5" fill="none"/><path d="M760 194L749.0 188.5L749.0 199.5z" fill="#0f1316"/>
+    <rect x="760" y="166" width="110" height="56" rx="6" fill="#ffffff" stroke="#0a6b58" stroke-width="3"/><text x="815.0" y="199.5" font-size="16" font-weight="600" fill="#0f1316" text-anchor="middle">Gate</text>
+    <text x="455" y="392" font-size="15" font-weight="400" fill="#4b555d" text-anchor="middle">The quorum waits for all four, so a late blocking finding still reaches the gate.</text>
   </g>
 </svg>

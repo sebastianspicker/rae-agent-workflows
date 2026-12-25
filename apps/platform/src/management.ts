@@ -43,25 +43,33 @@ export function createManagementServer({
     pending = true;
     const abort = new AbortController();
     controller = abort;
+    let decided = false;
     const timeout = setTimeout(() => {
-      metrics.ready = 0;
+      if (!decided) metrics.ready = 0;
       abort.abort();
     }, timeoutMs);
     timeout.unref();
     try {
-      const [available, snapshot] = await Promise.allSettled([
-        source.isReady(abort.signal),
-        source.lifecycleSnapshot(abort.signal),
-      ]);
-      if (available.status === "rejected" || snapshot.status === "rejected") {
-        metrics.ready = 0;
-        return;
-      }
-      if (!stopped && !abort.signal.aborted) {
-        metrics.applySnapshot(snapshot.value);
-        metrics.ready = available.value ? 1 : 0;
-        refreshed = Date.now();
-      }
+      // Only isReady decides readiness; a failed metrics query keeps the last values.
+      const readiness = source.isReady(abort.signal).then(
+        (available) => {
+          if (stopped || abort.signal.aborted) return;
+          decided = true;
+          metrics.ready = available ? 1 : 0;
+          refreshed = Date.now();
+        },
+        () => {
+          metrics.ready = 0;
+        },
+      );
+      const snapshot = source.lifecycleSnapshot(abort.signal).then(
+        (value) => {
+          if (!stopped && !abort.signal.aborted) metrics.applySnapshot(value);
+        },
+        () => {},
+      );
+      // Both are awaited, so a failed probe cannot let the next refresh overlap a running query.
+      await Promise.all([readiness, snapshot]);
     } catch {
       metrics.ready = 0;
     } finally {

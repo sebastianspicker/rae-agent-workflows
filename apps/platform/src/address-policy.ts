@@ -58,21 +58,13 @@ function ipv6Prefix(base: string, prefixLength: number) {
   return { words: ipv6Words(base), prefixLength };
 }
 
+// Only global unicast (2000::/3) is public; these are the non-global ranges inside it.
 const NON_GLOBAL_IPV6_PREFIXES = (
   [
-    ["::", 96],
-    ["::ffff:0:0", 96],
-    ["64:ff9b::", 96],
-    ["64:ff9b:1::", 48],
-    ["100::", 64],
     ["2001::", 23],
     ["2001:db8::", 32],
     ["2002::", 16],
     ["3fff::", 20],
-    ["5f00::", 16],
-    ["fc00::", 7],
-    ["fe80::", 10],
-    ["ff00::", 8],
   ] satisfies [string, number][]
 ).map(([base, prefixLength]) => ipv6Prefix(base, prefixLength));
 
@@ -89,7 +81,10 @@ function hasIpv6Prefix(words: number[], prefix: { words: number[]; prefixLength:
 
 function privateIpv6(address: string) {
   const words = ipv6Words(address);
-  return NON_GLOBAL_IPV6_PREFIXES.some((prefix) => hasIpv6Prefix(words, prefix));
+  return (
+    (words[0] & 0xe000) !== 0x2000 ||
+    NON_GLOBAL_IPV6_PREFIXES.some((prefix) => hasIpv6Prefix(words, prefix))
+  );
 }
 
 export function publicAddress(address: string) {

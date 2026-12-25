@@ -293,6 +293,14 @@ export function checkCoverageMin(
   const source = resolvePath(artifact, sourcePath);
   if (!Array.isArray(source))
     return failedCriterion(`Field "${criterion.source_path}" is not an array`);
+  const filterPath = criterion.source_filter_path;
+  // A filter field that no entry has is a typo, not an empty selection.
+  if (
+    filterPath &&
+    source.length > 0 &&
+    !source.some((entry) => isRecord(entry) && resolvePath(entry, filterPath) !== undefined)
+  )
+    return failedCriterion(`No entry of "${sourcePath}" has the filter field "${filterPath}"`);
   const sourceIds = coverageSourceIds(source, criterion);
 
   if (sourceIds.length === 0) {

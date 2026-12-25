@@ -2,6 +2,7 @@
 /**
  * Provides the stable autonomous CLI entrypoint while execution lives in focused helpers.
  */
+import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertSupportedNodeRuntime } from "../primitives/node-runtime.js";
@@ -155,7 +156,7 @@ async function main(): Promise<void> {
     const { runWorkflow } = await import("../run/autonomous-actions.js");
     return runWorkflow(command, options);
   }
-  throw new Error(`unknown autonomous command: ${command}`);
+  throw new Error(`unknown autonomous command: ${command}. Run: npm run rae -- agent --help`);
 }
 
 function isHelpCommand(command: string, options: CliOptions): boolean {
@@ -183,7 +184,10 @@ function ignoreClosedPipe(stream: NodeJS.WriteStream): void {
   });
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (
+  process.argv[1] &&
+  realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+) {
   ignoreClosedPipe(process.stdout);
   ignoreClosedPipe(process.stderr);
   try {

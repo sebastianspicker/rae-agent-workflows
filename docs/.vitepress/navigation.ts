@@ -7,6 +7,7 @@ export const navigation: DefaultTheme.SidebarItem[] = [
   },
   {
     text: "Tutorials",
+    collapsed: false,
     items: [
       {
         text: "Graph Engineering with RAE",
@@ -32,6 +33,7 @@ export const navigation: DefaultTheme.SidebarItem[] = [
   },
   {
     text: "How-To",
+    collapsed: true,
     items: [
       {
         text: "Choose an Execution Model",
@@ -77,6 +79,7 @@ export const navigation: DefaultTheme.SidebarItem[] = [
   },
   {
     text: "Reference",
+    collapsed: true,
     items: [
       {
         text: "Workflow Rubric",
@@ -97,6 +100,10 @@ export const navigation: DefaultTheme.SidebarItem[] = [
       {
         text: "Architecture",
         items: [
+          {
+            text: "Architecture Guide",
+            link: "/ARCHITECTURE",
+          },
           {
             text: "System Overview",
             link: "/reference/architecture/system-overview",
@@ -282,6 +289,7 @@ export const navigation: DefaultTheme.SidebarItem[] = [
   },
   {
     text: "Explanation",
+    collapsed: true,
     items: [
       {
         text: "Overview",
@@ -383,6 +391,7 @@ export const navigation: DefaultTheme.SidebarItem[] = [
   },
   {
     text: "Governance",
+    collapsed: true,
     items: [
       {
         text: "Documentation Policy",
@@ -412,6 +421,7 @@ export const navigation: DefaultTheme.SidebarItem[] = [
   },
   {
     text: "Project",
+    collapsed: true,
     items: [
       {
         text: "Changelog",
@@ -441,6 +451,7 @@ export const navigation: DefaultTheme.SidebarItem[] = [
   },
   {
     text: "Case Studies",
+    collapsed: true,
     items: [
       {
         text: "Phased Orchestration",

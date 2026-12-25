@@ -4,9 +4,21 @@
 
 ### Changed
 
+- Recover a pending fixing transaction before the PRD is read, and before state
+  commands write. `--doctor` and `--discard-transaction` work without a PRD.
+- Keep PRD edits made during a run, copy a consistent baseline, promote only the
+  content that was checked, and promote `prd.json` last.
+- Handle SIGHUP, refuse recovery while the provider's process group runs,
+  exclude `/tmp` and `$TMPDIR` from the fixing sandbox, and redact more
+  credential forms, also when output capture is off.
+- Leave new ignored paths outside the scope out of the result instead of failing
+  the story, and let a forced discard go on with a damaged baseline copy or a
+  replaced parent folder.
+- Reject shared report paths and unsupported scope syntax, count scope failures
+  towards skipping, and reject a second action or a missing option value.
 - `--discard-transaction <id>` is refused once promotion started unless
   `--force` is given; forced discards keep sibling backups in place, list the
-  possibly half-promoted live paths, move the journal last and remove the
+  possibly half-promoted live paths, move the journal first and remove the
   pointer last. A pointer whose journal is missing is kept with a warning.
 - Journal an `installing` state before each staging-to-live rename, and block
   automatic cleanup after uncertain provider containment.

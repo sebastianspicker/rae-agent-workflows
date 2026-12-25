@@ -36,7 +36,12 @@ import { appendTraceEvent } from "../run/trace.js";
 import { writeJson } from "../run/state.js";
 import { createRuntimeStateGuard, reconcileRuntimeStateGuard } from "../run/runtime-state-guard.js";
 import { scheduleWorkflow } from "./workflow-scheduler.js";
-import { readEnvelopeFile, WRITER_REVERIFICATION_FINDING } from "./workflow-scheduler-common.js";
+import {
+  attemptFailure,
+  readEnvelopeFile,
+  WRITER_REVERIFICATION_FINDING,
+} from "./workflow-scheduler-common.js";
+import { redact } from "../agents/agent-provider-runtime.js";
 import { normalizeEvidenceCommand } from "../primitives/command-evidence.js";
 import { writeExclusiveFileAtomic } from "../primitives/atomic-file.js";
 import { canonicalJson } from "./workflow-contract.js";
@@ -128,6 +133,9 @@ interface WorkerRequest extends AgentPhaseOptions {
 interface RuntimeFailure extends Error {
   workflowWaiting?: boolean;
   workflowTerminal?: boolean;
+  workflowNoRetry?: boolean;
+  /** Fingerprint of the worktree before the attempt that broke a guard. */
+  workflowGuard?: string;
 }
 interface DeterministicPayload extends Record<string, unknown> {
   node_id: string;
@@ -178,6 +186,29 @@ function workspaceMutationFingerprint(workspaceRoot: string): string {
   return hash.digest("hex");
 }
 
+/** One value for everything a read-only node must leave alone, ignored paths included. */
+function guardBaseline(fingerprint: string, ignored: Readonly<Record<string, string>>): string {
+  return createHash("sha256")
+    .update(`${fingerprint}\0${canonicalJson(ignored)}`)
+    .digest("hex");
+}
+
+function guardFailure(message: string, baseline: string): RuntimeFailure {
+  const error: RuntimeFailure = new Error(message);
+  error.workflowGuard = baseline;
+  return error;
+}
+
+/**
+ * A provider that may still be running must not get a second attempt beside it. The worker reports
+ * its own provider's state only as text, so the marker is read from its message.
+ */
+function workerFailure(message: string, uncertain: boolean): RuntimeFailure {
+  const error: RuntimeFailure = new Error(message);
+  if (uncertain || message.includes("containment_uncertain")) error.workflowNoRetry = true;
+  return error;
+}
+
 function latestPassedEnvelope(directory: string): WorkflowEnvelope | undefined {
   const loopIteration = (envelope: WorkflowEnvelope): number =>
     "loop_iteration" in envelope ? (envelope.loop_iteration ?? 1) : 1;
@@ -191,16 +222,48 @@ function latestPassedEnvelope(directory: string): WorkflowEnvelope | undefined {
     .at(-1);
 }
 
-function assertSafeOwnershipPath(
-  planNode: WorkflowNode,
-  pathValue: unknown,
-): asserts pathValue is string {
+/**
+ * A repository-relative file or directory; ownership covers everything below a directory. Null for
+ * an entry that can never match a changed path.
+ */
+function matchableOwnedPath(planNode: WorkflowNode, pathValue: unknown): string | null {
   const unsafe =
     typeof pathValue !== "string" ||
     !pathValue ||
     pathValue.startsWith("/") ||
     pathValue.split("/").includes("..");
   if (unsafe) throw new Error(`ownership plan ${planNode.id} contains an unsafe path`);
+  const normalized = pathValue.replace(/^(?:\.\/)+/, "");
+  const [top] = normalized.split("/");
+  const unmatchable =
+    !normalized || top === "." || top === ".git" || top === ".pipeline" || /\*/.test(normalized);
+  return unmatchable ? null : normalized;
+}
+
+/** Checks a finished plan, so that the planner is asked again and not the writer that follows it. */
+function assertUsablePlan(
+  planNode: WorkflowNode,
+  plan: Record<string, unknown>,
+  provesCommands: boolean,
+): void {
+  const paths = Array.isArray(plan.file_ownership) ? plan.file_ownership : [];
+  for (const pathValue of paths) {
+    if (matchableOwnedPath(planNode, pathValue) !== null) continue;
+    throw new Error(
+      `ownership plan ${planNode.id} entry ${JSON.stringify(pathValue)} cannot be owned: name a file or directory such as src/feature, without wildcards, "." or paths in .git or .pipeline`,
+    );
+  }
+  if (!provesCommands) return;
+  const commands = Array.isArray(plan.verification_commands) ? plan.verification_commands : [];
+  for (const command of commands) {
+    if (typeof command !== "string") continue;
+    const normalized = normalizeEvidenceCommand(command);
+    // Evidence is redacted, so such a command could be confused with a different one.
+    if (redact(normalized) !== normalized)
+      throw new Error(
+        `ownership plan ${planNode.id} has a verification command that reads like a credential (${redact(normalized)}), so its run cannot be proved: name the underlying command instead`,
+      );
+  }
 }
 
 function ownershipPlan(context: RuntimeContext): OwnershipPayload {
@@ -215,14 +278,17 @@ function ownershipPlan(context: RuntimeContext): OwnershipPayload {
       : null;
   if (!plan || !Array.isArray(plan.file_ownership) || plan.file_ownership.length === 0)
     throw new Error(`ownership plan ${planNode.id} must declare file_ownership`);
-  for (const pathValue of plan.file_ownership) assertSafeOwnershipPath(planNode, pathValue);
+  // Plans of earlier versions may hold entries that match nothing; they grant nothing either.
+  const file_ownership = plan.file_ownership
+    .map((pathValue) => matchableOwnedPath(planNode, pathValue))
+    .filter((owned) => owned !== null);
   const commands = plan.verification_commands;
   if (
     commands !== undefined &&
     !(Array.isArray(commands) && commands.every((c) => typeof c === "string"))
   )
     throw new Error(`ownership plan ${planNode.id} verification_commands must be strings`);
-  return plan as OwnershipPayload;
+  return { ...plan, file_ownership } as OwnershipPayload;
 }
 
 /** Plan verification commands lacking an exit-0, workspace-root command event. */
@@ -309,17 +375,22 @@ async function runWorker(
   if (proc.error) throw new Error(`workflow agent worker failed to start: ${proc.error.message}`);
   if (proc.termination) {
     const uncertain = proc.termination.containmentUncertain ? "; containment_uncertain" : "";
-    throw new Error(
+    throw workerFailure(
       `workflow agent worker was terminated (${proc.termination.reason})${uncertain}: ${proc.stderrTail.trim()}`,
+      proc.termination.containmentUncertain,
     );
   }
   if (proc.backgroundCleanup?.containmentUncertain) {
-    throw new Error(
+    throw workerFailure(
       `workflow agent worker left background processes that could not be stopped; containment_uncertain: ${proc.stderrTail.trim()}`,
+      true,
     );
   }
   if (proc.status !== 0) {
-    throw new Error(`workflow agent worker exited with ${proc.status}: ${proc.stderrTail.trim()}`);
+    throw workerFailure(
+      `workflow agent worker exited with ${proc.status}: ${proc.stderrTail.trim()}`,
+      false,
+    );
   }
   try {
     return JSON.parse(proc.stdout) as ProviderResult;
@@ -554,11 +625,12 @@ async function executeProviderNode(
     eventLogPath,
     instance.signal,
   );
+  // Before the artifact is judged: an invalid one is retried, and the change would then be missed.
+  assertReadOnlyNodeDidNotMutate(context, node, beforeFingerprint, ignoredBefore);
+  const ignoredFindings = ignoredPathFindings(context, node, ignoredBefore, beforeFingerprint);
   validateProviderArtifact(context, node, result);
   const changed = changedPaths(context.workspaceRoot);
-  assertReadOnlyNodeDidNotMutate(context, node, beforeFingerprint);
   assertWriterEvidence(context, node, result, changed);
-  const ignoredFindings = ignoredPathFindings(context, node, ignoredBefore);
   const contextEvidence = instance.context
     ? {
         ...instance.context.evidence,
@@ -606,6 +678,7 @@ export function ignoredPathFindings(
   context: RuntimeContext,
   node: WorkflowNode,
   ignoredBefore: Readonly<Record<string, string>>,
+  beforeFingerprint = "",
 ): Array<Record<string, unknown>> {
   const after = ignoredPathFingerprints(context.workspaceRoot, context.ignoredWalkLimits);
   const changed = changedIgnoredPaths(ignoredBefore, after);
@@ -618,12 +691,18 @@ export function ignoredPathFindings(
   );
   if ((changed.length || unverifiable.length) && node.access !== "write") {
     const detail = [
-      changed.length ? `added, removed, or changed gitignored paths: ${changed.join(", ")}` : "",
+      changed.length
+        ? `added, removed, or changed gitignored paths: ${changed.join(", ")} (only added paths can be undone; after any other change to ignored files, start a new run)`
+        : "",
       unverifiable.length
         ? `gitignored directories too large to fingerprint: ${unverifiable.join(", ")}`
         : "",
     ].filter(Boolean);
-    throw new Error(`read-only node ${node.id} ${detail.join("; ")}`);
+    const message = `read-only node ${node.id} ${detail.join("; ")}`;
+    // Too large to fingerprint is a limit of this check, not a change someone could undo.
+    throw changed.length
+      ? guardFailure(message, guardBaseline(beforeFingerprint, ignoredBefore))
+      : new Error(message);
   }
   if (node.access !== "write") return [];
   const blocked = changed.filter(
@@ -780,7 +859,7 @@ function providerRequest(
     sandboxMode: node.access === "write" ? "workspace-write" : "read-only",
     model: instance.execution?.model ?? context.options.model ?? undefined,
     reasoningEffort: instance.execution?.reasoning_effort ?? context.options["reasoning-effort"],
-    variant: instance.execution?.variant,
+    variant: instance.execution?.variant ?? context.options.variant,
     routeId: instance.execution?.route_id ?? null,
     capabilities: instance.execution?.capabilities ?? null,
     sourceRoot: context.projectRoot,
@@ -789,6 +868,29 @@ function providerRequest(
     timeoutMs: Number(context.options["timeout-seconds"] ?? 1800) * 1000,
     allowUnsafeCommand: context.options["allow-unsafe-command-provider"] === true,
   };
+}
+
+/** A later error must not hide that the provider may still be running. */
+function keepNoRetry(error: unknown, earlier: unknown): unknown {
+  if (error instanceof Error && attemptFailure(earlier).noRetry)
+    (error as RuntimeFailure).workflowNoRetry = true;
+  return error;
+}
+
+/** Throws a guard failure when a failed read-only attempt left changes behind. */
+function assertUnchangedAfterFailure(
+  context: RuntimeContext,
+  node: WorkflowNode,
+  beforeFingerprint: string,
+  ignoredBefore: Readonly<Record<string, string>>,
+  cause: unknown,
+): void {
+  try {
+    assertReadOnlyNodeDidNotMutate(context, node, beforeFingerprint, ignoredBefore);
+    ignoredPathFindings(context, node, ignoredBefore, beforeFingerprint);
+  } catch (error) {
+    if (attemptFailure(error).guard) throw keepNoRetry(error, cause);
+  }
 }
 
 async function runProviderWorker(
@@ -805,11 +907,14 @@ async function runProviderWorker(
   const beforeFingerprint = workspaceMutationFingerprint(context.workspaceRoot);
   const ignoredBefore = ignoredPathFingerprints(context.workspaceRoot, context.ignoredWalkLimits);
   if (node.access !== "write") {
-    return {
-      result: await runWorker(request, context.workspaceRoot, signal),
-      beforeFingerprint,
-      ignoredBefore,
-    };
+    try {
+      const result = await runWorker(request, context.workspaceRoot, signal);
+      return { result, beforeFingerprint, ignoredBefore };
+    } catch (error) {
+      // A failed attempt may have changed files too, and a retry would take them as its baseline.
+      assertUnchangedAfterFailure(context, node, beforeFingerprint, ignoredBefore, error);
+      throw error;
+    }
   }
   createRuntimeStateGuard(context.workspaceRoot, context.runId, node.id);
   let result: ProviderResult | undefined;
@@ -818,14 +923,16 @@ async function runProviderWorker(
     result = await runWorker(request, context.workspaceRoot, signal);
   } catch (error) {
     executionError = error;
-  } finally {
+  }
+  try {
     const reconciliation = reconcileRuntimeStateGuard(context.workspaceRoot, {
       allowedRefs: [relative(resolve(context.workspaceRoot, ".pipeline"), eventLogPath)],
       expectedRunId: context.runId,
     });
-    if (reconciliation.tampered) {
-      executionError = new Error(`provider modified protected runtime state in ${node.id}`);
-    }
+    if (reconciliation.tampered)
+      throw new Error(`provider modified protected runtime state in ${node.id}`);
+  } catch (error) {
+    executionError = keepNoRetry(error, executionError);
   }
   if (executionError) throw executionError;
   if (!result) throw new Error(`workflow provider ${node.id} returned no result`);
@@ -846,6 +953,9 @@ function validateProviderArtifact(
     throw new Error(`node ${node.id} returned an invalid payload: ${detail}`.slice(0, 2000));
   }
   assertGitStateInvariant(context.workspaceRoot, context.initialGitState, node.id);
+  // Planned commands are compared with recorded evidence for Codex writers only.
+  if (node.ownership_plan === true)
+    assertUsablePlan(node, result.artifact, result.provider === "codex");
 }
 
 /** Reuses one selected-contract validator for the lifetime of an immutable workflow object. */
@@ -876,12 +986,20 @@ function assertReadOnlyNodeDidNotMutate(
   context: RuntimeContext,
   node: WorkflowNode,
   beforeFingerprint: string,
+  ignoredBefore: Readonly<Record<string, string>>,
 ): void {
   if (
     node.access !== "write" &&
     workspaceMutationFingerprint(context.workspaceRoot) !== beforeFingerprint
   ) {
-    throw new Error(`read-only node ${node.id} changed repository content`);
+    const changed = changedPaths(context.workspaceRoot);
+    const listed = changed.length
+      ? ` (changed paths in the worktree: ${changed.slice(0, 8).join(", ")}${changed.length > 8 ? ", …" : ""})`
+      : "";
+    throw guardFailure(
+      `read-only node ${node.id} changed repository content${listed}`,
+      guardBaseline(beforeFingerprint, ignoredBefore),
+    );
   }
 }
 
@@ -1021,7 +1139,7 @@ export function evaluateGate(
   return { status: failed ? "failed" : "passed", findings, inputsFailed };
 }
 
-function deterministicNode(
+export function deterministicNode(
   context: RuntimeContext & { options: AutonomousActionOptions },
   node: WorkflowNode,
   inputs: WorkflowInput[],
@@ -1103,6 +1221,12 @@ function deterministicNode(
       throw new Error(`transform node ${node.id} is missing its transform contract`);
     }
     payload.items = applyWorkflowTransform(node.transform, source);
+    // A transform reshapes items; what its inputs found still has to reach the gate.
+    return {
+      status: payload.status,
+      payload,
+      findings: inputs.flatMap(({ envelope }) => envelope.findings ?? []),
+    };
   }
   if (node.kind === "gate") {
     const evaluation = evaluateGate(node, inputs, context.workflow);
@@ -1125,7 +1249,10 @@ function compareEnvelopeOrder(left: WorkflowEnvelope, right: WorkflowEnvelope): 
   return leftIteration - rightIteration || leftAttempt - rightAttempt;
 }
 
-/** Picks the newest envelope per instance by (loop_iteration, attempt). */
+/**
+ * Picks the newest envelope per instance and loop iteration. Version 2.0 envelopes carry no
+ * instance id, and the scheduler needs every iteration to rebuild its repair accounting.
+ */
 export function resumeEnvelopes(context: RuntimeContext): WorkflowEnvelope[] {
   const root = resolve(context.runDir, "workflow", "attempts");
   if (!existsSync(root)) return [];
@@ -1143,7 +1270,7 @@ export function resumeEnvelopes(context: RuntimeContext): WorkflowEnvelope[] {
       if (envelope.workflow_digest !== context.workflowDigest) {
         throw new Error(`resume envelope ${nodeId} does not match the immutable workflow snapshot`);
       }
-      const id = envelopeInstanceId(envelope);
+      const id = `${envelopeInstanceId(envelope)}\0${envelopeOrder(envelope)[0]}`;
       const prior = latestByInstance.get(id);
       if (!prior || compareEnvelopeOrder(envelope, prior) >= 0) latestByInstance.set(id, envelope);
     }
@@ -1173,6 +1300,12 @@ export async function runGraphWorkflow(
     workflow: context.workflow,
     runId: context.runId,
     runDir: context.runDir,
+    guardResolved: (baseline) =>
+      baseline ===
+      guardBaseline(
+        workspaceMutationFingerprint(context.workspaceRoot),
+        ignoredPathFingerprints(context.workspaceRoot, context.ignoredWalkLimits),
+      ),
     maxConcurrency:
       options["max-concurrency"] === undefined ? undefined : Number(options["max-concurrency"]),
     maxRepairRounds:

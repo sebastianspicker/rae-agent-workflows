@@ -14,6 +14,9 @@ const HIDDEN_CONTROL_RANGES = [
   [11, 12],
   [14, 31],
   [127, 159],
+  [0x061c, 0x061c],
+  [0x200b, 0x200b],
+  [0x200e, 0x200f],
   [0x202a, 0x202e],
   [0x2066, 0x2069],
 ] as const;
@@ -89,6 +92,14 @@ export function loadPrd(paths: RuntimePaths): Prd {
   return checkPrd(paths, value, schema);
 }
 
+/**
+ * Re-reads the live PRD before a status write. Reports written during this run already exist, so
+ * the refusal to overwrite them is left to the check made before each story runs.
+ */
+export function reloadPrd(paths: RuntimePaths): Prd {
+  return validatePrdValue(paths, parsePrd(readRuntimeFile(paths, paths.prdFile)), false);
+}
+
 /** Reads a bundle file confined to the repository, or the schema from an external package. */
 function readRuntimeFile(paths: RuntimePaths, file: string): Buffer {
   const limit = 4 * 1024 * 1024;
@@ -102,7 +113,7 @@ function readRuntimeFile(paths: RuntimePaths, file: string): Buffer {
 }
 
 /** Validates an in-memory PRD with the shipped schema and story rules. */
-export function validatePrdValue(paths: RuntimePaths, value: unknown): Prd {
+export function validatePrdValue(paths: RuntimePaths, value: unknown, overwriteCheck = true): Prd {
   let schema: object;
   try {
     schema = JSON.parse(readRuntimeFile(paths, paths.schemaFile).toString("utf8")) as object;
@@ -110,10 +121,10 @@ export function validatePrdValue(paths: RuntimePaths, value: unknown): Prd {
     throw new RalphError(`Invalid PRD schema JSON: ${String(error)}`, EXIT.prd);
   }
   assertVisibleValues(value);
-  return checkPrd(paths, value, schema);
+  return checkPrd(paths, value, schema, overwriteCheck);
 }
 
-function checkPrd(paths: RuntimePaths, value: unknown, schema: object): Prd {
+function checkPrd(paths: RuntimePaths, value: unknown, schema: object, overwriteCheck = true): Prd {
   const ajv = new Ajv2020({ allErrors: true, strict: true, strictRequired: false });
   addFormats(ajv);
   const validate = ajv.compile(schema);
@@ -126,19 +137,44 @@ function checkPrd(paths: RuntimePaths, value: unknown, schema: object): Prd {
   }
   const prd = value as Prd;
   const ids = new Set<string>();
+  // --aggregate-reports writes summary.md, so no story may use it either.
+  const reports = new Set([
+    `${safeRelativePath(prd.defaults.report_dir, "defaults.report_dir")}/summary.md`.toLowerCase(),
+  ]);
   for (const story of prd.stories) {
     if (ids.has(story.id)) throw new RalphError(`Duplicate story id: ${story.id}`, EXIT.prd);
     ids.add(story.id);
     assertSingleLine(story);
+    assertSupportedScope(story);
     const created = story.acceptance_criteria.filter((line) => CREATED.test(line));
     if (created.length !== 1)
       throw new RalphError(
         `Story ${story.id} must contain exactly one Created <path>.md acceptance criterion`,
         EXIT.prd,
       );
-    extractReportPath(created[0] ?? "", prd, paths, false);
+    const report = extractReportPath(created[0] ?? "", prd, paths, false, overwriteCheck);
+    if (reports.has(report.toLowerCase()))
+      throw new RalphError(
+        `Story ${story.id} report path is already used by another story or by the report summary: ${report}`,
+        EXIT.prd,
+      );
+    reports.add(report.toLowerCase());
   }
   return prd;
+}
+
+/**
+ * Rejects scope syntax the matcher does not support and would silently match nothing with. Only
+ * open fixing stories are held to their scope; elsewhere it is guidance for the prompt.
+ */
+function assertSupportedScope(story: Story): void {
+  if (story.mode !== "fixing" || story.passes) return;
+  for (const pattern of story.scope)
+    if (/[{}]|\/$/u.test(pattern))
+      throw new RalphError(
+        `Story ${story.id} has an unsupported scope pattern: ${pattern} (only *, ** and ? are wildcards; list alternatives as separate patterns and end a directory with /**)`,
+        EXIT.prd,
+      );
 }
 
 /** Titles, scope patterns, and step titles must be single lines so they cannot forge prompt text. */
@@ -178,6 +214,7 @@ export function extractReportPath(
   prd: Prd,
   paths: RuntimePaths,
   strict = true,
+  overwriteCheck = true,
 ): string {
   let first = CREATED.exec(line)?.[1] ?? "";
   first = first.replace(/^`|`$/gu, "").replace(/^\.\//u, "");
@@ -199,6 +236,7 @@ export function extractReportPath(
     throw new RalphError(`Report path resolves outside repository: ${relativePath}`, EXIT.scope);
   if (
     !strict &&
+    overwriteCheck &&
     existsSync(absolute) &&
     relativePath !== reportDir &&
     !relativePath.startsWith(`${reportDir}/`) &&

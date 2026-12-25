@@ -4,7 +4,6 @@
 import type {
   DriftAdjudication,
   DriftClaim,
-  DriftClaimType,
   DriftFinding,
   DriftVerificationStatus,
   ExtractorClaimInput,
@@ -47,8 +46,6 @@ interface CorrelationPair {
   first: ExtractorClaimInput;
   second?: ExtractorClaimInput;
 }
-
-const TAXONOMY: DriftClaimType[] = ["interface", "invariant", "security", "performance", "docs"];
 
 export function correlateClaims(
   first: ExtractorClaimSet,
@@ -370,52 +367,5 @@ function buildDualExtractorResult(
       resolution_policy:
         "both verified => verified; any violated without verified => violated; verified+violated => partial; missing counterpart => unverifiable",
     },
-  };
-}
-
-export interface DriftQualityClassMetrics {
-  precision: number;
-  recall: number;
-  f1: number;
-}
-
-export interface DriftQualityMetrics {
-  overall: DriftQualityClassMetrics;
-  by_class: Record<DriftClaimType, DriftQualityClassMetrics>;
-}
-
-export function toMetrics(tp: number, fp: number, fn: number): DriftQualityClassMetrics {
-  const precision = tp + fp === 0 ? 0 : tp / (tp + fp);
-  const recall = tp + fn === 0 ? 0 : tp / (tp + fn);
-  const f1 = precision + recall === 0 ? 0 : (2 * precision * recall) / (precision + recall);
-  return { precision, recall, f1 };
-}
-
-export function evaluateDriftQuality(
-  expected: DriftClaimType[],
-  predicted: DriftClaimType[],
-): DriftQualityMetrics {
-  const byClass = {} as Record<DriftClaimType, DriftQualityClassMetrics>;
-
-  let totalTp = 0;
-  let totalFp = 0;
-  let totalFn = 0;
-
-  for (const taxonomyClass of TAXONOMY) {
-    const expectedCount = expected.filter((entry) => entry === taxonomyClass).length;
-    const predictedCount = predicted.filter((entry) => entry === taxonomyClass).length;
-    const tp = Math.min(expectedCount, predictedCount);
-    const fp = Math.max(0, predictedCount - expectedCount);
-    const fn = Math.max(0, expectedCount - predictedCount);
-
-    totalTp += tp;
-    totalFp += fp;
-    totalFn += fn;
-    byClass[taxonomyClass] = toMetrics(tp, fp, fn);
-  }
-
-  return {
-    overall: toMetrics(totalTp, totalFp, totalFn),
-    by_class: byClass,
   };
 }

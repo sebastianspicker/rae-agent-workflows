@@ -1,5 +1,5 @@
-/** Apply RAE's public type and color system to the documentation theme. */
+/** The default theme in the colours and type of the console, from its token file. */
 import DefaultTheme from "vitepress/theme";
-import "../../stylesheets/brand.css";
+import "../../../apps/operator/static/css/tokens.css";
 import "./rae.css";
 export default DefaultTheme;

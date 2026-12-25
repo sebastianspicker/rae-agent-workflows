@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /** Validated configuration and explicit mutation modes for the history cleaner. */
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { rewriteRepository, type Repository, type RewriteOptions } from "./git.js";
 import type { Target } from "./objects.js";
@@ -57,6 +57,10 @@ const help = `Usage: coauthor-trailer-cleaner [OPTIONS] [<github_repo_url> <abso
   --quiet | --verbose  Select output detail
   --version | --help   Show version or help
 `;
+
+function causeOf(error: unknown): Error | undefined {
+  return error instanceof Error && error.cause instanceof Error ? error.cause : undefined;
+}
 
 export function main(args: string[]): number {
   if (args.includes("--help") || args.includes("-h")) {
@@ -211,7 +215,10 @@ export function main(args: string[]): number {
         console.log("Dry run: no objects or refs were written; pass --apply to rewrite.");
       if (result.nothingToChange) console.log("Nothing to change.");
       if (result.recoveryRef) console.log(`Recovery ref: ${result.recoveryRef}`);
+      // Warnings first: they qualify the commands below.
       for (const warning of result.warnings ?? []) console.error(`[warn] ${warning}`);
+      if (result.publishCommand) console.log(`To publish this rewrite: ${result.publishCommand}`);
+      if (result.restoreCommand) console.log(`To restore the branch: ${result.restoreCommand}`);
       if (result.residualRefs?.length)
         console.error(
           `[warn] Residual exposure: these refs still contain rewritten original commits (and their trailers): ${result.residualRefs.join(", ")}`,
@@ -227,12 +234,16 @@ export function main(args: string[]): number {
     } catch (error) {
       failures++;
       console.error(`[error] ${error instanceof Error ? error.message : String(error)}`);
+      for (let cause = causeOf(error); cause; cause = causeOf(cause))
+        console.error(`[error] caused by: ${cause.message}`);
     }
   }
   console.log(failures ? `Done. ${failures}/${repos.length} failed.` : "Done.");
   return failures ? 1 : 0;
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// npm installs bins as symlinks, while import.meta.url names the real file.
+const entry = process.argv[1];
+if (entry && existsSync(entry) && import.meta.url === pathToFileURL(realpathSync(entry)).href) {
   try {
     process.exitCode = main(process.argv.slice(2));
   } catch (error) {

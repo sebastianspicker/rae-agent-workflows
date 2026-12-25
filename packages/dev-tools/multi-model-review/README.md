@@ -15,7 +15,9 @@ the findings or extractor results to process.
 
 Accepts a non-empty `reviewer_findings` array and:
 
-1. deduplicates similar findings with Jaccard token similarity;
+1. deduplicates similar findings of different reviewers with Jaccard token
+   similarity; two findings of one reviewer are never merged, and the merged
+   finding records the other ids and texts in `evidence`;
 2. promotes severity when findings overlap;
 3. evaluates cost and benefit; and
 4. returns a structured review report.
@@ -32,6 +34,10 @@ adjudicates exactly two supplied extractor claim sets in
 metadata.
 
 The action fails when the target cannot be read.
+
+Heuristic mode compares words, not meaning. It does not understand negation, so
+"must require" counts as covered by "must not require". `#` lines inside fenced
+code are not headings.
 
 ## Input
 
@@ -61,8 +67,12 @@ Standard run-result envelope (`success`, `data`, `metadata`, `logs`).
 ## Usage
 
 ```bash
-echo '{ ... }' | node dist/index.js
+echo '{ ... }' | WORKSPACE_ROOT=/path/to/repository node dist/index.js
 ```
+
+`drift-detect` reads `target_ref` below `WORKSPACE_ROOT`, which defaults to
+`/workspace`, the mount point of the container image. A request that was
+processed exits 0; an error envelope (`success: false`) exits 1.
 
 ## Development
 

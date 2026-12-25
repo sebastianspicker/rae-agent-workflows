@@ -1,14 +1,14 @@
 ---
 status: historical
 owner: loops
-last_reviewed: 2026-07-16
+last_reviewed: 2026-12-25
 source_of_truth: editorial
 evidence_links: ../reference/repo-map.md
 ---
 
 # Case Study: Ralph Loop
 
-Ralph `0.3.0` is a Codex-only deterministic loop for bounded, story-scoped work.
+Ralph `0.4.0` is a Codex-only deterministic loop for bounded, story-scoped work.
 
 ## What it contributes
 

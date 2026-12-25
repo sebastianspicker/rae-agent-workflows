@@ -2,7 +2,7 @@
 /**
  * Preregistered experiment CLI: validate, plan, run, label, report and export trial evidence.
  */
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -12,6 +12,7 @@ import {
 } from "@rae/contracts";
 import { repositoryRoot } from "../primitives/installation-paths.js";
 import { assertSupportedNodeRuntime } from "../primitives/node-runtime.js";
+import { executableFromPath } from "../agents/agent-provider-runtime.js";
 import {
   experimentDefaults,
   type LoadedExperiment,
@@ -22,7 +23,12 @@ import { exportTaskResults, exportTrials, renderDatasheet } from "../run/experim
 import { readTrialExecution, trialOutcomeDigest } from "../run/experiment-journal.js";
 import { verifyTrialEvidence } from "../run/experiment-evidence.js";
 import { planTrials } from "../run/experiment-plan.js";
-import { aggregateExperiment, renderBenchmarkCard } from "../run/experiment-report.js";
+import {
+  type AttainableSignificance,
+  aggregateExperiment,
+  attainableSignificance,
+  renderBenchmarkCard,
+} from "../run/experiment-report.js";
 import {
   assertExperimentLock,
   assertProvidersReady,
@@ -110,6 +116,35 @@ function parseOptions(argv: string[]): CliOptions {
   return options;
 }
 
+const COMMAND_OPTIONS = new Map<string, readonly string[]>([
+  ["verify-evidence", ["experiment", "output", "json"]],
+  ["analyze", ["bundle", "json"]],
+  ["validate", ["experiment", "json"]],
+  ["plan", ["experiment", "output", "json"]],
+  [
+    "run",
+    [
+      "experiment",
+      "output",
+      "max-trials",
+      "dry-run",
+      "cleanup-work",
+      "acknowledge-interrupted",
+      "json",
+    ],
+  ],
+  ["label", ["experiment", "output", "trial", "rater", "layer", "note"]],
+  ["report", ["experiment", "output", "json"]],
+  ["export", ["experiment", "output", "format"]],
+]);
+
+function assertCommandOptions(command: string, options: CliOptions): void {
+  const allowed = COMMAND_OPTIONS.get(command);
+  if (!allowed) return;
+  const extra = Object.keys(options).find((key) => key !== "_" && !allowed.includes(key));
+  if (extra) throw new Error(`option --${extra} does not apply to experiment ${command}`);
+}
+
 function stringOption(options: CliOptions, key: string): string | undefined {
   const value = options[key];
   return typeof value === "string" ? value : undefined;
@@ -145,8 +180,41 @@ function print(line: string): void {
   process.stdout.write(`${line}\n`);
 }
 
+function printSignificance(power: AttainableSignificance): void {
+  print(`independent units ${power.units} (${power.unit})`);
+  print(
+    `smallest attainable adjusted p ${Number(power.smallest_adjusted_p.toPrecision(3))} (alpha ${power.alpha}, ${power.comparisons} comparisons)`,
+  );
+}
+
+/** Says before any money is spent that no result of this design could be significant. */
+function warnIfUndecidable(power: AttainableSignificance): void {
+  if (power.smallest_adjusted_p < power.alpha) return;
+  process.stderr.write(
+    `warning: this design cannot return "supported" or "refuted": the smallest attainable adjusted p is not below alpha ${power.alpha}. Add independent ${power.unit} units, or preregister fewer arms or metrics.\n`,
+  );
+}
+
+/** Bare command names must resolve now; workspace-relative ones exist only after a run. */
+function assertCheckCommandsOnPath(loaded: LoadedExperiment): void {
+  for (const task of loaded.tasks)
+    for (const check of [
+      ...task.acceptance.checks,
+      ...(task.seeded_defects ?? []).map((defect) => defect.detector),
+    ]) {
+      if (check.kind !== "command" || check.command[0].includes("/")) continue;
+      if (!executableFromPath(check.command[0]))
+        throw new Error(
+          `task ${task.task_id} check ${check.check_id}: command not found on PATH: ${check.command[0]}`,
+        );
+    }
+}
+
 function validateCommand(options: CliOptions): void {
   const loaded = loadFromOptions(options);
+  assertCheckCommandsOnPath(loaded);
+  const power = attainableSignificance(loaded.experiment, loaded.tasks);
+  warnIfUndecidable(power);
   const summary = {
     experiment_id: loaded.experiment.experiment_id,
     experiment_digest: loaded.digest,
@@ -155,6 +223,7 @@ function validateCommand(options: CliOptions): void {
     tasks: loaded.tasks.length,
     arms: loaded.experiment.arms.length,
     planned_trials: planTrials(loaded).length,
+    significance: power,
   };
   if (options.json === true) {
     print(JSON.stringify(summary, null, 2));
@@ -165,6 +234,7 @@ function validateCommand(options: CliOptions): void {
   print(`tasks ${summary.tasks}`);
   print(`arms ${summary.arms}`);
   print(`planned trials ${summary.planned_trials}`);
+  printSignificance(power);
 }
 
 function planCommand(options: CliOptions): void {
@@ -172,11 +242,14 @@ function planCommand(options: CliOptions): void {
   const outputDir = outputDirectory(options, loaded);
   const trials = planTrials(loaded);
   const lock = writeExperimentLock(outputDir, loaded, trials);
+  const significance = attainableSignificance(loaded.experiment, loaded.tasks);
+  warnIfUndecidable(significance);
   if (options.json === true) {
-    print(JSON.stringify({ output: outputDir, lock }, null, 2));
+    print(JSON.stringify({ output: outputDir, lock, significance }, null, 2));
     return;
   }
   print(`output ${outputDir}`);
+  printSignificance(significance);
   print("sequence\ttrial_id\tarm\ttask");
   for (const trial of lock.trials)
     print(`${trial.sequence}\t${trial.trial_id}\t${trial.arm_id}\t${trial.task_id}`);
@@ -331,7 +404,11 @@ function readTrialRecords(outputDir: string, loaded: LoadedExperiment): Experime
         const finish = readTrialExecution(outputDir, loaded, trial, inputs.digest, "finished");
         if (lock?.schema_version === "3.0.0" && (!start || !finish))
           throw new Error(
-            `trial execution receipt missing: ${record.trial_id}; run recovery before reporting`,
+            `trial execution receipt missing: ${record.trial_id}; ${
+              start
+                ? "run `experiment run` with the same --output to record it, then report again"
+                : "the record cannot be verified without its start receipt"
+            }`,
           );
         if (finish && finish.record_digest !== trialOutcomeDigest(record))
           throw new Error(
@@ -441,7 +518,7 @@ function exportCommand(options: CliOptions): void {
       renderDatasheet({
         experiment: loaded.experiment,
         experimentDigest: loaded.digest,
-        suite: selectedSuite(loaded),
+        suite: loaded.suite.suite,
         suiteDigest: loaded.suite.digest,
         records,
       }),
@@ -455,6 +532,7 @@ async function main(): Promise<void> {
   const options = parseOptions(rest);
   if (["help", "--help", "-h"].includes(command) || options.help === true) return usage();
   if (options._.length > 0) throw new Error(`unexpected argument ${options._[0]}`);
+  assertCommandOptions(command, options);
   switch (command) {
     case "verify-evidence": {
       const loaded = loadFromOptions(options);
@@ -503,7 +581,10 @@ async function main(): Promise<void> {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (
+  process.argv[1] &&
+  realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+) {
   try {
     await main();
   } catch (error) {

@@ -37,7 +37,9 @@ evidence_links: evidence-index.md
 
 ## Metrics for provisional claims
 
-No claim below has a retained measurement yet. Each stays `provisional` until
+No claim in this table has a retained measurement yet. CLM-024 and CLM-025 are
+not in it: they describe an implementation and are checked against the files and
+measurements they link. Each claim below stays `provisional` until
 the named measurement is run and recorded in the
 [Evidence Index](evidence-index.md). Each sentence states the observation that
 would count against the claim. Three of the metrics are encoded as

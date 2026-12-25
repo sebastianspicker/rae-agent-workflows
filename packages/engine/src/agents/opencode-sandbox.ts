@@ -2,7 +2,7 @@
 import { spawnSync } from "node:child_process";
 import type { SpawnSyncReturns } from "node:child_process";
 import { createHash } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { redact } from "./agent-provider-runtime.js";
 import { boundedProcessFailure } from "./agent-provider-runtime.js";
@@ -108,11 +108,17 @@ export function opencodeSandboxProfile({
   if (sandboxMode === "workspace-write") rules.push(`(allow file-write* (subpath "${workspace}"))`);
   if (authSource) rules.push(`(allow file-read* (literal "${escapeSeatbelt(authSource)}"))`);
   void sourceRoot;
-  for (const pathValue of [
+  // Seatbelt matches real paths. The allow rules above use them, so a denial written only for a
+  // symlinked root would protect nothing.
+  const root = realpathSync(workspaceRoot);
+  for (const pathValue of new Set([
+    resolve(root, ".git"),
+    resolve(root, ".pipeline"),
     resolve(workspaceRoot, ".git"),
     resolve(workspaceRoot, ".pipeline"),
+    runDir && existsSync(runDir) ? realpathSync(runDir) : runDir,
     runDir,
-  ]) {
+  ])) {
     if (pathValue) {
       const value = escapeSeatbelt(pathValue);
       rules.push(`(deny file-read* file-write* (literal "${value}") (subpath "${value}"))`);

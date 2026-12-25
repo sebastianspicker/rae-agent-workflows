@@ -1,7 +1,7 @@
 ---
 status: experimental
 owner: orchestration
-last_reviewed: 2026-10-07
+last_reviewed: 2026-12-25
 source_of_truth: apps/platform
 evidence_links: ../claims/claims-ledger.md
 ---
@@ -22,8 +22,8 @@ and artifact metadata. The worker polls the control plane over HTTPS, renews
 its lease, maps logical projects to private canonical Git roots, verifies
 local profile digests, runs the sandboxed Codex child, and reports its result.
 
-Optional S3-compatible storage reserves immutable objects by SHA-256 key,
-issues five-minute upload and download URLs, and verifies the object digest and
+Optional S3-compatible storage reserves immutable objects under
+`reservations/<reservation id>/<sha256>`, issues five-minute upload and download URLs, and verifies the object digest and
 size before marking it verified. A checksum mismatch is copied to a quarantine
 key and rejected.
 
@@ -36,17 +36,29 @@ does not expose an arbitrary command, Git publication, or deployment action.
 Workers receive 60-second fenced leases and send heartbeats every 20 seconds.
 The store accepts heartbeat, report, and artifact finalization only while the
 lease is active and its worker and fence match. Expired leases are reconciled
-back to queued state. Read nodes may run four-wide; a write node excludes other
-active nodes in both the PostgreSQL and in-memory implementations.
+back to queued state. Both the PostgreSQL and in-memory implementations allow
+up to four read leases on a run, and a write node excludes other active nodes.
+In practice a run executes one node at a time: it is pinned to the first worker
+that claims it, and a worker executes one claim at a time. The four-reader
+limit only matters if several processes share one worker ID.
 
 Run pinning and explicit rebind require matching repository and worktree
 digests from the run and worker. This is an implementation boundary, not proof
 that a worker is otherwise isolated or trusted.
 
+The digests are statements by the operator. The worker registers
+`RAE_REPOSITORY_DIGEST` and `RAE_WORKTREE_DIGEST` from its environment once and
+never compares them with the mapped project root. Write nodes run directly in
+that root and change it while the registered worktree digest stays the same, so
+a later run pinned to that digest executes on the changed tree, and a retried
+write node starts on the previous attempt's partial edits.
+
 ## Security boundary
 
-Hosted configuration requires OIDC unless explicit development, insecure-auth,
-and insecure-HTTP flags are all set. OIDC validation checks an exact issuer,
+Hosted configuration requires OIDC unless `platform.development` and
+`platform.allowInsecureAuth` are both set, which is limited to loopback
+addresses. `platform.allowInsecureHttp` is needed only when
+`server.publicBaseUrl` is an `http://` URL. OIDC validation checks an exact issuer,
 audience, JWKS URL, configured asymmetric signing algorithms and token type,
 subject, bounded issue time, and unexpired expiration. Routes also require a
 named `rae.*` scope and a project claim. Worker identifiers must equal the
@@ -54,9 +66,10 @@ token subject.
 
 The development compose file is intentionally not a hosted deployment
 configuration. It uses loopback cleartext ports and development credentials
-for PostgreSQL and MinIO. The checked-in image runs as `node`, uses a read-only
-application filesystem at runtime, and still requires deployment-specific
-network, identity, database, object-store, and operational controls.
+for PostgreSQL and MinIO. The checked-in image runs as `node`. It does not make
+its filesystem read-only; that needs a run option such as
+`docker run --read-only`. It still requires deployment-specific network,
+identity, database, object-store, and operational controls.
 
 ## Evidence status
 

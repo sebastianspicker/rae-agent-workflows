@@ -44,6 +44,10 @@ npm run rae -- orchestrate run-stage --run-id <run-id> --phase arm
 npm run rae -- orchestrate summarize-run --run-id <run-id> --format markdown
 ```
 
+These commands reject unknown options, missing values and extra arguments. Stage
+and summary commands also reject a run id that is not the one in the current
+pipeline state, so an older run cannot be summarized after a new `init`.
+
 `orchestrate init` with no argument initialises `.pipeline` in the directory it
 was invoked from. Pass a path or `--project-root <path>` to initialise another
 directory. The other stage commands also run in the invoking directory and
@@ -92,7 +96,7 @@ state.
 ## Package references
 
 - [Package README](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/packages/engine/README.md)
-- [Runbook](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/docs/how-to/engine-runbook.md)
+- [Runbook](../../how-to/engine-runbook.md)
 - [Platform support](../engine/adapter-platforms.md)
 - [Repository map](../repo-map.md)
 

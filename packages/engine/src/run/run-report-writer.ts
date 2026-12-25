@@ -98,8 +98,8 @@ function reportData(context: AutonomousLifecycleContext, outcome: RunOutcome): R
   };
 }
 
-function workflowEnvelopeFiles(runDir: string): string[] {
-  const root = resolve(runDir, "workflow", "attempts");
+function workflowEnvelopeFiles(runDir: string, name = "attempts"): string[] {
+  const root = resolve(runDir, "workflow", name);
   if (!existsSync(root)) return [];
   return readdirSync(root, { withFileTypes: true })
     .filter((entry) => entry.isDirectory())
@@ -180,7 +180,12 @@ function writerBlockingFindings(
 /** Latest envelope per node instance, ordered by (loop_iteration, attempt); exported for tests. */
 export function graphRows(runDir: string): GateRow[] {
   const latest = new Map<unknown, GateRow & { attempt: number; loopIteration: number }>();
-  for (const pathValue of workflowEnvelopeFiles(runDir)) {
+  // Failed v2.0 attempts are stored apart. Read them first so a passed envelope wins a tie.
+  const files = [
+    ...workflowEnvelopeFiles(runDir, "failed-attempts"),
+    ...workflowEnvelopeFiles(runDir),
+  ];
+  for (const pathValue of files) {
     const envelope = readJsonStrict(pathValue);
     const instanceId = envelope.instance_id ?? envelope.node_id;
     const prior = latest.get(instanceId);

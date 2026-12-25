@@ -56,7 +56,7 @@ const RECOVERY_PREFIX = ".rae-profile-recovery-";
 interface JournalEntry {
   relative: string;
   /** Digest and size of the pre-transaction file (bytes live in the sidecar), or null if absent. */
-  expected: { sha256: string; size: number; sidecar: string } | null;
+  expected: { sha256: string; size: number; sidecar: string; mode?: number } | null;
   /** SHA-256 of the bytes this transaction installs, or null when it removes the file. */
   installed: string | null;
   quarantines: string[];
@@ -364,6 +364,7 @@ export async function transact(
             sha256: digest(mutation.expected.data),
             size: mutation.expected.data.length,
             sidecar: `${SIDECARS}/${index}.expected`,
+            mode: mutation.expected.mode,
           }
         : null,
       installed: mutation.replacement === null ? null : digest(mutation.replacement),
@@ -468,7 +469,10 @@ function parseJournal(data: Buffer, managed: readonly string[]): JournalData {
           !/^[a-f0-9]{64}$/u.test(expected.sha256) ||
           !Number.isSafeInteger(expected.size) ||
           typeof expected.sidecar !== "string" ||
-          !SIDECAR_NAME.test(expected.sidecar))) ||
+          !SIDECAR_NAME.test(expected.sidecar) ||
+          // Absent in journals written by earlier versions.
+          (expected.mode !== undefined &&
+            (!Number.isInteger(expected.mode) || expected.mode < 0 || expected.mode > 0o777)))) ||
       (item.installed !== null &&
         (typeof item.installed !== "string" || !/^[a-f0-9]{64}$/u.test(item.installed))) ||
       !Array.isArray(item.quarantines) ||
@@ -580,7 +584,7 @@ function recoverEntry(
         if (source) {
           renameAt(parent.fd, source, parent.fd, parent.name);
           fsyncSync(parent.fd);
-        } else writeNoClobber(parent.fd, parent.name, expected.data);
+        } else writeNoClobber(parent.fd, parent.name, expected.data, false, entry.expected?.mode);
       }
       try {
         clean = same(readNamed(parent.fd, parent.name, false), expected);
@@ -646,26 +650,40 @@ function lockRecovery(root: number): () => void {
   }
 }
 
+/** The journal of a crashed transaction, or null when there is none. */
+function interruptedJournal(root: number, managed: readonly string[]): JournalData | null {
+  const state = fileState(root, JOURNAL);
+  if (!state.exists) return null;
+  const journal = parseJournal(state.data, managed);
+  if (holderAlive(journal.pid, journal.started))
+    throw new Error(
+      `Profile ${journal.action} is still running (pid ${journal.pid}); wait for it to finish. If that process is gone, remove ${JOURNAL} only after reviewing it`,
+    );
+  return journal;
+}
+
 /**
  * Recovers a transaction interrupted by a crash: every journaled path returns to its
  * pre-transaction bytes. Refuses while the journaled process is alive. Paths changed by another
  * actor are left alone and recorded in a `.rae-profile-recovery-*` directory, which blocks
  * further installs until reviewed.
  */
-export function recoverInterrupted(root: number, managed: readonly string[]): boolean {
-  const state = fileState(root, JOURNAL);
-  if (!state.exists) {
+export function recoverInterrupted(
+  root: number,
+  managed: readonly string[],
+  beforeLock: () => void = () => {},
+): boolean {
+  if (!interruptedJournal(root, managed)) {
     // A finished transaction whose sidecars outlived its journal.
     removeSidecars(root);
     return false;
   }
-  const journal = parseJournal(state.data, managed);
-  if (holderAlive(journal.pid, journal.started))
-    throw new Error(
-      `Profile ${journal.action} is still running (pid ${journal.pid}); wait for it to finish. If that process is gone, remove ${JOURNAL} only after reviewing it`,
-    );
+  beforeLock();
   const unlock = lockRecovery(root);
   try {
+    // Another run may have recovered, or started a transaction, before the lock was ours.
+    const journal = interruptedJournal(root, managed);
+    if (!journal) return false;
     if (journal.state === "preparing") {
       // Sidecars were still being written, so no live file was touched.
       removeJournal(root);

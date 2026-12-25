@@ -171,6 +171,12 @@ node packages/engine/dist/scripts/pipeline-init.js \
   --cleanup-worktree <git-root>/.worktrees/<run-id>
 ```
 
+It refuses a run that is active, waits for a decision, or was approved and not
+yet resumed; stop such a run first. It also refuses a branch whose commits the
+primary checkout does not contain. After a squash or rebase merge Git cannot see
+that the changes arrived, so check them and remove the worktree and branch
+yourself.
+
 ## Troubleshooting
 
 - Runtime mismatch: run `npm run rae -- doctor` and use the supported

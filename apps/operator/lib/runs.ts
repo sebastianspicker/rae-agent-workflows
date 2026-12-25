@@ -1,5 +1,5 @@
 /** Projects durable pipeline runs into the console's bounded public view. */
-import { existsSync, readdirSync, realpathSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync, readFileSync, statSync } from "node:fs";
 import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -7,15 +7,17 @@ import { basename, join, resolve } from "node:path";
 import {
   ensureRuntimeStateReadable,
   graphStatus,
+  lastBlockMessage,
   listCheckpoints,
   lockOwnerAlive,
   memoryStatus,
   projectOperatorEvents,
   readOperatorEventsAfter,
   readOperatorControl,
+  redact,
   inspectRuntimeStateGuard,
 } from "@rae/engine";
-import { sanitizeLogText, validateRunId } from "./security.js";
+import { sanitizeLogText, scrubMessage, validateRunId } from "./security.js";
 import type { OperatorProject } from "./security.js";
 import type { OperatorEvent, OperatorRun } from "../static/js/types.js";
 
@@ -176,7 +178,10 @@ export class CatalogIndex {
         ? summaries.map(publicRunSummary)
         : await mapWithConcurrency(summaries, 4, async (run) => {
             await new Promise<void>((resolveReady) => setImmediate(resolveReady));
-            return projectRunDetails(project, run);
+            // The full task belongs to the single-run response; a page of them would be large.
+            const row = { ...projectRunDetails(project, run) };
+            delete row.task_full;
+            return row;
           });
     return {
       runs,
@@ -200,10 +205,53 @@ export class CatalogIndex {
   ): Promise<InternalRun> {
     validateRunId(runId);
     if (this.closed) throw new Error("run catalog is closed");
-    const run = (await this.reconcile(project)).runs.find((candidate) => candidate.id === runId);
+    const run =
+      (await this.refreshCached(project, runId)) ??
+      (await this.reconcile(project)).runs.find((candidate) => candidate.id === runId);
     if (!run) throw Object.assign(new Error("run not found"), { status: 404 });
     if (view === "summary") return run;
     return view === "checkpoints" ? withCheckpoints(run) : projectRunDetails(project, run);
+  }
+
+  /**
+   * Rechecks one known run where it was last found instead of rescanning every worktree. Any
+   * doubt about its guard, ownership or directory returns null, which leads to a full scan.
+   */
+  private async refreshCached(
+    project: OperatorProject,
+    runId: string,
+  ): Promise<InternalRun | null> {
+    const snapshot = this.snapshots.get(project.id);
+    const index = snapshot?.runs.findIndex((candidate) => candidate.id === runId) ?? -1;
+    const cached = snapshot?.runs[index];
+    if (!snapshot || !cached || cached.guarded || !cached.state) return null;
+    const { workspaceRoot } = cached;
+    const guarded = () =>
+      (inspectRuntimeStateGuard(workspaceRoot) as { found: boolean }).found === true;
+    try {
+      const projectRoot = await realpath(project.root);
+      if ((await realpath(workspaceRoot)) !== workspaceRoot || guarded()) return null;
+      const state = await readJsonAsync<PipelineState | null>(
+        join(workspaceRoot, ".pipeline", "pipeline-state.json"),
+        null,
+      );
+      if (!state || !belongsToProject(state, workspaceRoot, projectRoot)) return null;
+      if (!(await lstat(join(workspaceRoot, ".pipeline", "runs", runId))).isDirectory())
+        return null;
+      const directory = { id: runId, workspaceRoot, state };
+      const cacheKey = `${workspaceRoot}\0${runId}`;
+      const signature = await runIdentitySignature(directory);
+      const run =
+        snapshot.signatures.get(cacheKey) === signature
+          ? withLiveness(cached)
+          : await lightweightRunAsync(project, directory);
+      if (guarded()) return null;
+      snapshot.runs[index] = run;
+      snapshot.signatures.set(cacheKey, signature);
+      return run;
+    } catch {
+      return null;
+    }
   }
 
   close(): void {
@@ -252,6 +300,50 @@ async function readJsonAsync<T>(pathValue: string, fallback: T): Promise<T> {
   } catch {
     return fallback;
   }
+}
+
+function isMissing(error: unknown): boolean {
+  return error instanceof Error && "code" in error && error.code === "ENOENT";
+}
+
+/** Falls back only for an absent file: a damaged one must not read as a healthy default. */
+async function readJsonIfPresent<T>(pathValue: string, fallback: T): Promise<T> {
+  let text: string;
+  try {
+    text = await readFile(pathValue, "utf8");
+  } catch (error) {
+    if (isMissing(error)) return fallback;
+    throw error;
+  }
+  return JSON.parse(text) as T;
+}
+
+const reportedUnreadable = new Set<string>();
+
+function reportUnreadable(location: string, error: unknown): void {
+  if (reportedUnreadable.has(location)) return;
+  reportedUnreadable.add(location);
+  const message = error instanceof Error ? error.message : String(error);
+  console.error(`operator cannot read run state: ${sanitizeLogText(`${location}: ${message}`)}`);
+}
+
+/** A row that says the run exists and nothing else; it offers no controls. */
+function unreadableRun(project: OperatorProject, workspaceRoot: string, id: string): InternalRun {
+  const lockPath = join(workspaceRoot, ".pipeline", "runs", id, "autonomous.lock");
+  return {
+    id,
+    project_id: project.id,
+    task: null,
+    status: "unreadable",
+    current_phase: null,
+    branch: null,
+    workspace_mode: null,
+    workspace_label: basename(workspaceRoot),
+    started_at: null,
+    updated_at: null,
+    runtime_active: lockOwnerAlive(lockPath),
+    workspaceRoot,
+  } as unknown as InternalRun;
 }
 
 async function registeredWorktreesAsync(
@@ -313,8 +405,9 @@ async function runDirectoriesAsync(
         return [];
       }
     });
-  } catch {
-    return [];
+  } catch (error) {
+    if (isMissing(error)) return [];
+    throw error;
   }
 }
 
@@ -324,8 +417,8 @@ async function lightweightRunAsync(
 ): Promise<InternalRun> {
   const runDir = join(run.workspaceRoot, ".pipeline", "runs", run.id);
   const [request, control] = await Promise.all([
-    readJsonAsync<JsonRecord>(join(runDir, "request.json"), {}),
-    readJsonAsync<JsonRecord>(join(runDir, "operator-control.json"), {
+    readJsonIfPresent<JsonRecord>(join(runDir, "request.json"), {}),
+    readJsonIfPresent<JsonRecord>(join(runDir, "operator-control.json"), {
       schema_version: "1.0.0",
       run_id: run.id,
       status: "running",
@@ -333,14 +426,15 @@ async function lightweightRunAsync(
       updated_at: null,
     }),
   ]);
-  const legacyStarted =
-    typeof request.requested_at === "string"
-      ? request.requested_at
-      : projectedEvents(run, runDir)[0]?.ts;
+  if (typeof control.status !== "string") throw new Error("operator control has no status");
+  const requestedAt = typeof request.requested_at === "string" ? request.requested_at : null;
+  const graphNative = record(request.workflow).mode === "graph-native";
+  const events = graphNative || !requestedAt ? projectedEvents(run, runDir) : [];
+  const legacyStarted = requestedAt ?? events[0]?.ts;
   return {
     id: run.id,
     project_id: project.id,
-    ...runIdentity(request, control, [], run),
+    ...runIdentity(request, control, events, run),
     ...runWorkspace(run),
     started_at:
       legacyStarted ?? (typeof control.updated_at === "string" ? control.updated_at : null),
@@ -373,6 +467,18 @@ async function runSignature(run: DiscoveredDirectory): Promise<string> {
   return identities.join("|");
 }
 
+async function runIdentitySignature(run: DiscoveredDirectory): Promise<string> {
+  const state = await fileIdentity(join(run.workspaceRoot, ".pipeline/pipeline-state.json"));
+  return `${state}|${await runSignature(run)}`;
+}
+
+/** An owner can die without touching the lock file, so liveness is rechecked on every hit. */
+function withLiveness(cached: InternalRun): InternalRun {
+  const lockPath = join(cached.workspaceRoot, ".pipeline", "runs", cached.id, "autonomous.lock");
+  const alive = lockOwnerAlive(lockPath);
+  return alive === cached.runtime_active ? cached : { ...cached, runtime_active: alive };
+}
+
 async function workspaceRunSummaries(
   project: OperatorProject,
   workspaceRoot: string,
@@ -380,25 +486,56 @@ async function workspaceRunSummaries(
   previousRuns: ReadonlyMap<string, InternalRun>,
   previousSignatures: ReadonlyMap<string, string>,
 ): Promise<CatalogSnapshot> {
-  const before = guardedWorkspaceRun(project, workspaceRoot);
+  const lastKnown = (runId: string) => previousRuns.get(`${workspaceRoot}\0${runId}`);
+  const before = guardedWorkspaceRun(project, workspaceRoot, lastKnown);
   if (before) return { runs: [before], signatures: new Map() };
   const directories = await runDirectoriesAsync(workspaceRoot, projectRoot);
   const signatures = new Map<string, string>();
-  const stateIdentity = await fileIdentity(join(workspaceRoot, ".pipeline/pipeline-state.json"));
   const runs = await mapWithConcurrency(directories, 32, async (run) => {
     const cacheKey = `${run.workspaceRoot}\0${run.id}`;
-    const signature = `${stateIdentity}|${await runSignature(run)}`;
-    signatures.set(cacheKey, signature);
-    const cached = previousRuns.get(cacheKey);
-    if (!cached || previousSignatures.get(cacheKey) !== signature)
-      return lightweightRunAsync(project, run);
-    // An owner can die without touching the lock file, so liveness is rechecked on every hit.
-    const lockPath = join(run.workspaceRoot, ".pipeline", "runs", run.id, "autonomous.lock");
-    const alive = lockOwnerAlive(lockPath);
-    return alive === cached.runtime_active ? cached : { ...cached, runtime_active: alive };
+    try {
+      const signature = await runIdentitySignature(run);
+      const cached = previousRuns.get(cacheKey);
+      const summary =
+        cached && previousSignatures.get(cacheKey) === signature
+          ? withLiveness(cached)
+          : await lightweightRunAsync(project, run);
+      signatures.set(cacheKey, signature);
+      return summary;
+    } catch (error) {
+      reportUnreadable(join(run.workspaceRoot, ".pipeline", "runs", run.id), error);
+      return unreadableRun(project, run.workspaceRoot, run.id);
+    }
   });
-  const after = guardedWorkspaceRun(project, workspaceRoot);
+  const after = guardedWorkspaceRun(project, workspaceRoot, lastKnown);
   return after ? { runs: [after], signatures: new Map() } : { runs, signatures };
+}
+
+/** Lists a failed workspace's runs by name only; none of their content is trusted. */
+async function unreadableWorkspaceRuns(
+  project: OperatorProject,
+  workspaceRoot: string,
+  previousRuns: ReadonlyMap<string, InternalRun>,
+): Promise<InternalRun[]> {
+  let ids: string[];
+  try {
+    const entries = await readdir(join(workspaceRoot, ".pipeline", "runs"), {
+      withFileTypes: true,
+    });
+    ids = entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name);
+  } catch {
+    ids = [...previousRuns.values()]
+      .filter((run) => run.workspaceRoot === workspaceRoot)
+      .map((run) => run.id);
+  }
+  return ids.flatMap((id) => {
+    try {
+      validateRunId(id);
+    } catch {
+      return [];
+    }
+    return [unreadableRun(project, workspaceRoot, id)];
+  });
 }
 
 async function discoverRunSummaries(
@@ -410,15 +547,23 @@ async function discoverRunSummaries(
   const previousRuns = new Map(
     (previous?.runs ?? []).map((run) => [`${run.workspaceRoot}\0${run.id}`, run]),
   );
-  const groups = await mapWithConcurrency(roots, 8, (workspaceRoot) =>
-    workspaceRunSummaries(
-      project,
-      workspaceRoot,
-      projectRoot,
-      previousRuns,
-      previous?.signatures ?? new Map(),
-    ),
-  );
+  const groups = await mapWithConcurrency(roots, 8, async (workspaceRoot) => {
+    try {
+      return await workspaceRunSummaries(
+        project,
+        workspaceRoot,
+        projectRoot,
+        previousRuns,
+        previous?.signatures ?? new Map(),
+      );
+    } catch (error) {
+      reportUnreadable(workspaceRoot, error);
+      return {
+        runs: await unreadableWorkspaceRuns(project, workspaceRoot, previousRuns),
+        signatures: new Map<string, string>(),
+      };
+    }
+  });
   const found = new Map<string, InternalRun>();
   const signatures = new Map<string, string>();
   for (const group of groups) {
@@ -433,7 +578,15 @@ async function discoverRunSummaries(
   };
 }
 
-function guardedWorkspaceRun(project: OperatorProject, workspaceRoot: string): InternalRun | null {
+/**
+ * The row of a run in a guarded write phase. Its state must not be read now, so it shows the last
+ * summary read before the phase, and null where there is none.
+ */
+function guardedWorkspaceRun(
+  project: OperatorProject,
+  workspaceRoot: string,
+  lastKnown: (runId: string) => InternalRun | undefined,
+): InternalRun | null {
   const guard = inspectRuntimeStateGuard(workspaceRoot) as {
     found: boolean;
     ownerActive?: boolean;
@@ -446,38 +599,49 @@ function guardedWorkspaceRun(project: OperatorProject, workspaceRoot: string): I
     ensureRuntimeStateReadable(workspaceRoot, { expectedRunId: guard.runId });
     return null;
   }
+  const id = guard.runId ?? "guarded-run";
+  const last = lastKnown(id);
   return {
-    id: guard.runId ?? "guarded-run",
-    project_id: project.id,
-    task: "Guarded workspace-write phase in progress",
-    status: "phase-active",
-    stop_requested: false,
-    current_phase: guard.phase ?? "build",
-    phase_order: PHASES,
+    task: null,
+    stop_requested: null,
+    branch: null,
+    workspace_mode: null,
+    started_at: null,
+    phase_order: [],
     completed_gates: [],
-    branch: "",
-    workspace_mode: "guarded",
+    gates: null,
+    evidence: { present: null },
+    resources: { input: null, output: null, cost: null, agent_calls: null },
+    ...last,
+    id,
+    project_id: project.id,
+    status: "phase-active",
+    needs_human_decision: false,
+    current_phase: guard.phase ?? last?.current_phase ?? null,
     workspace_label: basename(workspaceRoot),
-    started_at: guard.createdAt ?? null,
-    updated_at: guard.createdAt ?? null,
+    updated_at: guard.createdAt ?? last?.updated_at ?? null,
     runtime_active: true,
     guarded: true,
-    gates: PHASES.map((phase) => ({ phase, status: "pending" })),
-    evidence: { present: 0 },
-    resources: { input: null, output: null, cost: null, agent_calls: 0 },
     checkpoints: [],
     workspaceRoot,
-  };
+  } as unknown as InternalRun;
 }
 
 /** Detail projection is performed only after discovery and pagination. */
 export function projectRunDetails(project: OperatorProject, run: InternalRun): InternalRun {
-  const before = guardedWorkspaceRun(project, run.workspaceRoot);
-  if (before) return before;
-  // A guarded summary whose guard has since cleared has no state; the next poll rediscovers it.
-  if (run.guarded || !run.state) return run;
-  const result = summarizeRun(project, run as DiscoveredDirectory);
-  return guardedWorkspaceRun(project, run.workspaceRoot) ?? result;
+  const guarded = () =>
+    guardedWorkspaceRun(project, run.workspaceRoot, (id) => (id === run.id ? run : undefined));
+  try {
+    const before = guarded();
+    if (before) return before;
+    // A guarded summary whose guard has since cleared has no state; the next poll rediscovers it.
+    if (run.guarded || !run.state) return run;
+    const result = summarizeRun(project, run as DiscoveredDirectory);
+    return guarded() ?? result;
+  } catch (error) {
+    reportUnreadable(join(run.workspaceRoot, ".pipeline", "runs", run.id), error);
+    return unreadableRun(project, run.workspaceRoot, run.id);
+  }
 }
 
 /** Summary plus checkpoint rows: all that resume and checkpoint decisions read beyond a summary. */
@@ -566,6 +730,21 @@ function runResources(progress: JsonRecord, events: OperatorEvent[]) {
   };
 }
 
+const BLOCK_REASON_MAX = 500;
+
+/** Why a blocked run stopped, without secrets and local paths; null when nothing was recorded. */
+function blockReason(project: OperatorProject, run: DiscoveredDirectory): string | null {
+  let message: string | null;
+  try {
+    message = lastBlockMessage(run.id, run.workspaceRoot);
+  } catch {
+    return null;
+  }
+  if (!message) return null;
+  const clean = scrubMessage(sanitizeLogText(redact(message)), [project.root, run.workspaceRoot]);
+  return clean.slice(0, BLOCK_REASON_MAX) || null;
+}
+
 function summarizeRun(project: OperatorProject, run: DiscoveredDirectory): InternalRun {
   const runDir = join(run.workspaceRoot, ".pipeline", "runs", run.id);
   const request = readJson<JsonRecord>(join(runDir, "request.json"), {});
@@ -576,6 +755,7 @@ function summarizeRun(project: OperatorProject, run: DiscoveredDirectory): Inter
   const projectedArtifacts = events.filter((event) => event.event === "artifact_write");
   const checkpointRows = checkpoints(runDir);
   const workflow = workflowProjection(request, runDir);
+  const graphNative = record(request.workflow).mode === "graph-native";
   return {
     id: run.id,
     project_id: project.id,
@@ -585,7 +765,9 @@ function summarizeRun(project: OperatorProject, run: DiscoveredDirectory): Inter
     started_at: startedAt,
     updated_at: updatedAt,
     runtime_active: lockOwnerAlive(join(runDir, "autonomous.lock")),
-    gates: gateRows(runDir),
+    gates: graphNative ? graphGates(request, runDir) : gateRows(runDir),
+    task_full: fullTask(request, run.id),
+    blocked_reason: control.status === "blocked" ? blockReason(project, run) : null,
     evidence: { present: projectedArtifacts.length },
     resources: runResources(progress, events),
     checkpoints: checkpointRows,
@@ -622,7 +804,10 @@ function workflowInstances(runDir: string): JsonRecord[] {
 
 function collectLatestInstances(latest: Map<string, JsonRecord>, directory: string): void {
   for (const name of readdirSync(directory).filter((entry) => entry.endsWith(".json"))) {
-    addLatestInstance(latest, readJson<JsonRecord | null>(join(directory, name), null));
+    const file = join(directory, name);
+    const envelope = readJson<JsonRecord | null>(file, null);
+    // Envelopes carry no time, but each is written once, when its attempt ends.
+    addLatestInstance(latest, envelope && { ...envelope, recorded_at: fileTime(file) });
   }
 }
 
@@ -654,6 +839,7 @@ function publicInstance(envelope: JsonRecord, instanceId: string): JsonRecord {
     selection: nullableProperty(envelope, "selection"),
     quorum: nullableProperty(envelope, "quorum"),
     convergence: nullableProperty(envelope, "convergence"),
+    recorded_at: nullableProperty(envelope, "recorded_at"),
   };
 }
 
@@ -665,8 +851,20 @@ function propertyOr(source: JsonRecord, key: string, fallback: unknown): unknown
   return source[key] ?? fallback;
 }
 
+function fileTime(pathValue: string): string | null {
+  try {
+    return statSync(pathValue).mtime.toISOString();
+  } catch {
+    return null;
+  }
+}
+
+/** Oldest first; the record in the browser reads this order as the course of the run. */
 function compareInstances(left: JsonRecord, right: JsonRecord): number {
-  return String(left.instance_id).localeCompare(String(right.instance_id));
+  return (
+    String(left.recorded_at ?? "").localeCompare(String(right.recorded_at ?? "")) ||
+    String(left.instance_id).localeCompare(String(right.instance_id))
+  );
 }
 
 function publicGraphHealth(workspaceRoot: string, runId: string): JsonRecord {
@@ -674,7 +872,7 @@ function publicGraphHealth(workspaceRoot: string, runId: string): JsonRecord {
   const memory = graphMemoryHealth(workspaceRoot);
   return {
     ...publicGraphStatus(status),
-    stale_memory: memory.stale_facts ?? 0,
+    stale_memory: memory.stale_facts === undefined ? 0 : memory.stale_facts,
     unresolved_conflicts: graphConflicts(status, memory),
   };
 }
@@ -683,7 +881,7 @@ function graphMemoryHealth(workspaceRoot: string): JsonRecord {
   try {
     return record(memoryStatus(workspaceRoot));
   } catch {
-    return { stale_facts: 0, unresolved_conflicts: 1 };
+    return { stale_facts: null, unresolved_conflicts: null };
   }
 }
 
@@ -697,8 +895,41 @@ function publicGraphStatus(status: JsonRecord): JsonRecord {
   };
 }
 
-function graphConflicts(status: JsonRecord, memory: JsonRecord): number {
+function graphConflicts(status: JsonRecord, memory: JsonRecord): number | null {
+  if (memory.unresolved_conflicts === null) return null;
   return Number(status.unresolved_conflicts ?? 0) + Number(memory.unresolved_conflicts ?? 0);
+}
+
+/** The workflow's own gate nodes with the status their newest attempt recorded. */
+function graphGates(
+  request: JsonRecord,
+  runDir: string,
+): Array<{ phase: string; gate_id: string; status: string }> {
+  const nodes = record(record(request.workflow).snapshot).nodes;
+  return (Array.isArray(nodes) ? nodes.map(record) : []).flatMap((node) => {
+    const id = node.id;
+    if (node.kind !== "gate" || typeof id !== "string" || !/^[A-Za-z0-9][\w.-]*$/.test(id))
+      return [];
+    const directory = join(runDir, "workflow", "attempts", id);
+    const latest = new Map<string, JsonRecord>();
+    if (existsSync(directory)) collectLatestInstances(latest, directory);
+    const newest = [...latest.values()].sort(compareAttemptOrder).at(-1);
+    const status = typeof newest?.status === "string" ? newest.status : "pending";
+    return [{ phase: id, gate_id: id, status }];
+  });
+}
+
+/** Graph runs never advance the legacy phase state, so their position comes from node events. */
+function graphIdentity(request: JsonRecord, events: OperatorEvent[], runDir: string) {
+  const gates = graphGates(request, runDir);
+  const node = events.findLast((event) => event.event?.startsWith("workflow_node_"));
+  return {
+    current_phase: node?.phase ?? "",
+    phase_order: gates.map((gate) => gate.phase),
+    completed_gates: gates
+      .filter((gate) => gate.status === "passed")
+      .map((gate) => `${gate.phase}-gate`),
+  };
 }
 
 function runIdentity(
@@ -713,15 +944,26 @@ function runIdentity(
     needs_human_decision:
       typeof control.waiting_checkpoint_id === "string" && control.waiting_checkpoint_id.length > 0,
     stop_requested: control.stop_requested === true,
-    current_phase: runPhase(run, events),
-    phase_order: runPhaseOrder(run),
-    completed_gates: runCompletedGates(run),
+    ...(record(request.workflow).mode === "graph-native"
+      ? graphIdentity(request, events, join(run.workspaceRoot, ".pipeline", "runs", run.id))
+      : {
+          current_phase: runPhase(run, events),
+          phase_order: runPhaseOrder(run),
+          completed_gates: runCompletedGates(run),
+        }),
     graphNative: record(request.workflow).mode === "graph-native",
     gatesKnown: run.state.run_id === run.id,
   };
 }
 function runTask(request: JsonRecord, runId: string): string {
   return typeof request.task === "string" ? request.task.split("\n")[0].slice(0, 240) : runId;
+}
+const FULL_TASK_MAX_BYTES = 32 * 1024;
+function fullTask(request: JsonRecord, runId: string): string {
+  if (typeof request.task !== "string") return runId;
+  // Streaming decode drops a character the byte limit cut in half.
+  const bytes = Buffer.from(request.task, "utf8").subarray(0, FULL_TASK_MAX_BYTES);
+  return new TextDecoder().decode(bytes, { stream: true });
 }
 function runPhase(run: DiscoveredDirectory, events: OperatorEvent[]): string {
   return run.state.run_id === run.id
@@ -790,8 +1032,9 @@ export function publicRun(
     ...value,
     needs_human_decision: pendingCheckpoint || run.needs_human_decision === true,
     controls: {
-      stop: !run.guarded && ["running", "waiting"].includes(run.status ?? ""),
-      interrupt: run.id === ownedRunId,
+      // A write phase tolerates exactly one outside change: a recorded stop request.
+      stop: ["running", "waiting", "phase-active"].includes(run.status ?? ""),
+      interrupt: run.status !== "unreadable" && run.id === ownedRunId,
       resume:
         !run.guarded &&
         !run.runtime_active &&
@@ -800,6 +1043,8 @@ export function publicRun(
         isResumableStatus(run),
       cleanup:
         !run.guarded &&
+        !run.runtime_active &&
+        run.workspace_mode === "git-worktree" &&
         ["stopped", "blocked", "interrupted", "completed"].includes(run.status ?? ""),
     },
   };

@@ -97,6 +97,9 @@ enables versioning for you; enable it yourself on any other bucket (for
 example `aws s3api put-bucket-versioning --bucket <name>
 --versioning-configuration Status=Enabled`).
 
+`server.publicBaseUrl` must be an origin without path, query, fragment or
+credentials; a trailing slash is removed.
+
 Every route except `/healthz` and `/readyz` is checked against the Host
 allowlist (`server.host` and the host of `server.publicBaseUrl`). With
 `allowInsecureAuth = true` that allowlist must be non-empty and loopback-only,
@@ -107,19 +110,21 @@ or the control process refuses to start.
 Change to `apps/platform` for the following development commands.
 For an isolated cleartext development stack, review `dev/platform.toml` and set
 `RAE_DEV_MINIO_ACCESS_KEY` and `RAE_DEV_MINIO_SECRET_KEY` to disposable local
-values. Start only the
-loopback-published dependencies with `docker compose -f
-compose.yaml up -d postgres minio minio-init`, then export the configuration
-and the same MinIO credentials for the host-run control process. Its S3 client
-uses the default AWS credential chain, so artifact operations fail unless
-`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are set. Run the migration,
+values. Start only the loopback-published dependencies with `docker compose -f
+compose.yaml up -d --wait postgres` (it returns once PostgreSQL accepts
+connections) and `docker compose -f compose.yaml up -d minio minio-init`, then
+export the configuration and the same MinIO credentials for the host-run control
+process. Its S3 client uses the default AWS credential chain, so artifact
+operations fail unless `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are set.
+Run the migration,
 diagnostics and control process on the host so its anonymous development
 surface remains bound to the host loopback interface:
 
 ```bash
 export RAE_DEV_MINIO_ACCESS_KEY=<disposable-access-key>
 export RAE_DEV_MINIO_SECRET_KEY=<disposable-secret-key>
-docker compose -f compose.yaml up -d postgres minio minio-init
+docker compose -f compose.yaml up -d --wait postgres
+docker compose -f compose.yaml up -d minio minio-init
 export RAE_PLATFORM_CONFIG="$PWD/dev/platform.toml"
 export AWS_ACCESS_KEY_ID="$RAE_DEV_MINIO_ACCESS_KEY"
 export AWS_SECRET_ACCESS_KEY="$RAE_DEV_MINIO_SECRET_KEY"
@@ -145,7 +150,9 @@ file or its development credentials.
   `allowInsecureAuth = true` the fixed principal is `local-experiment`, so use
   that value.
 - `RAE_REPOSITORY_DIGEST` and `RAE_WORKTREE_DIGEST`: exactly 64 hex characters
-  (a sha256), not a 40-character git SHA.
+  (a sha256), not a 40-character git SHA. They are the operator's statement about
+  the mapped roots: the worker never computes or checks them, and write nodes
+  change a root without changing its registered digest.
 - `RAE_PROJECT_MAP_FILE`: see below.
 - `RAE_PLATFORM_UPLOAD_ARTIFACTS=true`: upload each successful attempt's
   published artifacts (`output.json`, `events.jsonl`, at most 20 MiB each) to
@@ -230,6 +237,12 @@ non-zero. The checks are:
 - a control plane that is untrusted under the worker's endpoint rules or does
   not answer `200` to an unauthenticated `GET /healthz` within 5 seconds.
 
+When those checks pass, `doctor` also loads the project map. A map that cannot
+be loaded, a missing profile, or a `.pipeline` directory in a mapped root that is
+not owned by the worker user with mode `0700` is reported as a problem. A local
+`rae` run can create `.pipeline` with mode `0755`; every hosted claim on that
+root fails until the mode is `0700`.
+
 A failed worker registration includes the control plane's status, error code and
 a bounded, redacted message.
 
@@ -258,6 +271,9 @@ Lease handling on the worker:
 
 - The worker keeps a local lease deadline (`last renewal + leaseSeconds`). The
   deadline starts when the claim request is sent.
+- A claim whose reply was lost is repeated with the same idempotency key, which
+  returns the same lease. If the first send is then too old for a regular
+  heartbeat to arrive in time, the worker sends one before executing.
 - A heartbeat `409`, `401` or `403`, or a passed deadline, aborts the claim
   immediately; transient heartbeat failures are retried until the deadline.
 - Heartbeat requests time out after `heartbeatSeconds`.
@@ -266,6 +282,9 @@ Lease handling on the worker:
   heartbeats and execution, never a result report.
 - `rae-platform-worker run` aborts its poll, heartbeat and execution on
   `SIGTERM` or `SIGINT`.
+
+Before sending a request the worker replaces U+0000 and unpaired surrogates
+with U+FFFD, because the control plane refuses them.
 
 When the executor throws, the worker logs the error and stack locally and
 reports only the first line of the message, at most 500 characters, with tokens,
@@ -284,15 +303,26 @@ refused and reported as a failure. The execution-profile v2 contract has no
 write field, so this policy lives in the worker's project map.
 
 Integration tests are intentionally skipped unless
-`RAE_PLATFORM_DATABASE_URL` is configured.
+`RAE_PLATFORM_DATABASE_URL` is configured. To run them against the development
+database, from `apps/platform` (the compose file requires the two MinIO
+variables to be set even when only PostgreSQL starts):
+
+```bash
+docker compose -f compose.yaml up -d --wait postgres
+RAE_PLATFORM_DATABASE_URL=postgres://rae:rae-dev-only@127.0.0.1:5432/rae_platform npm run test:integration
+```
 
 Claim waiting and reconciliation:
 
 - Worker claims wait through a shared PostgreSQL notification listener. Each
   claim probe opens a short transaction and releases every row and advisory
   lock before waiting.
-- Run creation and expired-lease reconciliation wake waiters; the worker
-  retries for at most 25 seconds.
+- Run creation, cancellation, reports, signals, rebind and expired-lease
+  reconciliation wake waiters; the wait is at most 25 seconds, and at most
+  `leaseSeconds - 2 * heartbeatSeconds`.
+- `LISTEN` needs a direct connection or a pooler in session mode. PgBouncer in
+  transaction mode drops the notifications, and new work then waits for the end
+  of a poll.
 - A successful claim is persisted with its idempotency key in the claiming
   transaction; empty results are never persisted, so a retried key can still
   claim newly queued work. Claims from both stores include `workerId` and an
@@ -315,6 +345,13 @@ seconds, sets a 30-second `statement_timeout` (migrations lift it), and logs
 idle client errors instead of crashing. A failed `ROLLBACK` discards the
 client. The management metrics include the pool's total, idle and waiting
 client counts and the number of active event streams.
+`rae_platform_stale_worker_queue_depth` counts queued nodes of runs pinned to a
+worker that has not claimed or sent a heartbeat for three lease durations; such
+a run waits until that worker returns or an operator rebinds it.
+Readiness depends only on the database and schema check; if the metrics query
+fails, the last values are kept.
+
+Concurrent `migrate` processes wait for each other on an advisory lock.
 
 The statement timeout is sent as the `-c statement_timeout` connection startup option,
 which PgBouncer and RDS Proxy reject. Behind either of them set
@@ -368,7 +405,8 @@ transaction. Each key is stored with a digest of its request: a retry with the
 same key and request replays the reply, while the same key with a different
 request returns `422` (`code: "idempotency_key_reused"`). Worker registration
 and artifact reservations honour their keys too; a reservation is deduplicated
-on `(workerId, nodeId, fence, key)`.
+on `(workerId, nodeId, fence, key)` and stays usable for a retry when signing
+the upload URL fails.
 
 Scopes by route:
 
@@ -388,13 +426,21 @@ Other route behavior:
   revision diffs and MCP runs in such projects.
 - Rebind answers an unknown worker, a worker of another project and a digest
   mismatch with one identical `409`.
+- A run read lists `nodes` (`{id, key, state}`) with `pinnedWorkerId` and the
+  two digests; `node.*` events carry `nodeKey`.
+- A request body with U+0000 or an unpaired surrogate, and a request target that
+  cannot be parsed or contains a backslash, answer `400`.
 - Signals reply with the appended event (`id`, `type`, `payload`, `traceparent`,
   `createdAt`) and rebind with `{runId, workerId}`, in both stores.
 - Event streams are capped at 256 globally and 8 per token subject (`503` above
   the cap) and send a `: ping` comment after 15 idle seconds.
+- A stream of a still active run ends after 30 minutes with `event: reconnect`;
+  `Last-Event-ID` resumes it when `from` is absent. A client that accepts no
+  data for 30 seconds is disconnected.
 
 `/mcp` is an allowlisted JSON-RPC MCP compatibility endpoint exposing run data
-and immutable events. MCP tool and resource (`rae-run`, `rae-events`) failures
+and immutable events. It accepts one message per `POST` (arrays answer `400`);
+`GET` and `DELETE` answer `405`. MCP tool and resource (`rae-run`, `rae-events`) failures
 follow REST: client errors (status below 500, validation) keep their message,
 and any other failure returns `internal error` while the real error is logged
 server-side. It is implemented with the MCP SDK's stateless Streamable HTTP

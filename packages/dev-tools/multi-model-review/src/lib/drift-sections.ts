@@ -17,6 +17,17 @@ function markdownHeading(line: string): string | undefined {
   return heading === undefined ? undefined : heading.trim();
 }
 
+/** Pairs each line with its heading text; `#` lines inside fenced code are not headings. */
+function headingLines(text: string): Array<[line: string, heading: string | undefined]> {
+  let fence = "";
+  return text.split("\n").map((line) => {
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (marker && !fence) fence = marker;
+    else if (marker?.startsWith(fence) && line.trim() === marker) fence = "";
+    return [line, fence ? undefined : markdownHeading(line)];
+  });
+}
+
 function appendSection(
   sections: Section[],
   heading: string | undefined,
@@ -49,8 +60,7 @@ export function parseSections(text: string): Section[] {
   let currentBodyLines: string[] = [];
   const preambleLines: string[] = [];
 
-  for (const line of text.split("\n")) {
-    const heading = markdownHeading(line);
+  for (const [line, heading] of headingLines(text)) {
     if (heading !== undefined) {
       appendSection(sections, currentHeading, currentBodyLines);
       currentHeading = heading;
@@ -71,8 +81,7 @@ export function parseSections(text: string): Section[] {
 
 export function extractNormalizedHeadings(text: string): Set<string> {
   const headings = new Set<string>();
-  for (const line of text.split("\n")) {
-    const heading = markdownHeading(line);
+  for (const [, heading] of headingLines(text)) {
     if (heading !== undefined) headings.add(normalize(heading));
   }
   return headings;

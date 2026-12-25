@@ -5,16 +5,21 @@ import { assembleWorkflowContextV22 } from "./workflow-context-v22.js";
 import { applyWorkflowV22Event, readWorkflowV22State } from "./workflow-v22-reducer.js";
 import {
   abortOnStop,
+  archiveResolvedGuard,
+  attemptFailure,
   checkpointResumable,
   conditionMatches as edgeConditionMatches,
   contextInputs,
   digest,
+  findingBlocks,
+  guardMessage,
   payloadField,
   isContextEdge,
   noProgressMessage,
   ownershipPlanInput,
   persistEnvelope,
 } from "./workflow-scheduler-common.js";
+import type { AttemptFailure, GuardResolved } from "./workflow-scheduler-common.js";
 import type {
   JsonValue,
   WorkflowsNodeEnvelopeV22,
@@ -79,6 +84,7 @@ interface ScheduleV22Options {
   verifiedGraphRecords?: unknown[];
   admittedMemory?: unknown[];
   contextPolicy?: Record<string, unknown>;
+  guardResolved?: GuardResolved;
 }
 type ContextAssembler = (options: Record<string, unknown>) => WorkflowContext;
 type StateReader = (options: Record<string, unknown>) => WorkflowV22State;
@@ -95,10 +101,7 @@ function inputsFor(
 ): WorkflowInput[] {
   return predecessors(workflow, nodeId)
     .filter((edge) => completed.has(edge.from))
-    .filter((edge) => {
-      const envelope = completed.get(edge.from);
-      return envelope ? conditionMatches(edge, envelope) : false;
-    })
+    .filter((edge) => edgeActive(workflow, edge, completed))
     .sort((left, right) => left.from.localeCompare(right.from))
     .map((edge) => ({ edge, envelope: completed.get(edge.from) as WorkflowsNodeEnvelopeV22 }));
 }
@@ -108,13 +111,49 @@ function predecessors(workflow: WorkflowsWorkflowV22, nodeId: string): WorkflowE
   return workflow.edges.filter((edge) => edge.to === nodeId && !isContextEdge(edge));
 }
 
-const edgeActive = (
+/** Blocking findings reach a gate even when another edge handles the failure itself. */
+function edgeActive(
+  workflow: WorkflowsWorkflowV22,
   edge: WorkflowEdge,
   completed: Map<string, Readonly<WorkflowsNodeEnvelopeV22>>,
-): boolean => {
+): boolean {
   const envelope = completed.get(edge.from);
-  return envelope ? conditionMatches(edge, envelope) : false;
-};
+  if (!envelope) return false;
+  if (conditionMatches(edge, envelope)) return true;
+  return (
+    envelope.status !== "passed" &&
+    (edge.condition ?? "success") === "success" &&
+    workflow.nodes.find(({ id }) => id === edge.to)?.kind === "gate" &&
+    (envelope.findings ?? []).some(findingBlocks)
+  );
+}
+
+/**
+ * A gate cannot decide on its other inputs while a node before it failed and no edge takes the
+ * failure up. An `any` join tolerates failures, so the search ends there.
+ */
+function hasUnhandledFailure(
+  workflow: WorkflowsWorkflowV22,
+  nodeId: string,
+  completed: Map<string, Readonly<WorkflowsNodeEnvelopeV22>>,
+  seen = new Set<string>(),
+): boolean {
+  return predecessors(workflow, nodeId).some(({ from }) => {
+    if (seen.has(from)) return false;
+    seen.add(from);
+    const envelope = completed.get(from);
+    if (
+      envelope &&
+      envelope.status !== "passed" &&
+      !workflow.edges.some(
+        (edge) => edge.from === from && !isContextEdge(edge) && conditionMatches(edge, envelope),
+      )
+    )
+      return true;
+    if (workflow.nodes.find(({ id }) => id === from)?.join === "any") return false;
+    return hasUnhandledFailure(workflow, from, completed, seen);
+  });
+}
 
 /** Nodes whose incoming edges are all resolved but none is active are skipped, transitively. */
 function disabledNodes(
@@ -130,7 +169,7 @@ function disabledNodes(
       const incoming = predecessors(workflow, node.id);
       if (!incoming.length) continue;
       if (!incoming.every((edge) => completed.has(edge.from) || disabled.has(edge.from))) continue;
-      if (incoming.some((edge) => edgeActive(edge, completed))) continue;
+      if (incoming.some((edge) => edgeActive(workflow, edge, completed))) continue;
       disabled.add(node.id);
       changed = true;
     }
@@ -148,9 +187,10 @@ function ready(
   if (node.id === workflow.entry_node) return true;
   const incoming = predecessors(workflow, node.id);
   if (!incoming.length) return false;
-  const active = incoming.filter((edge) => edgeActive(edge, completed));
+  const active = incoming.filter((edge) => edgeActive(workflow, edge, completed));
   if (node.kind === "join" && node.join === "any") return active.length > 0;
   if (!incoming.every((edge) => completed.has(edge.from) || disabled.has(edge.from))) return false;
+  if (node.kind === "gate" && hasUnhandledFailure(workflow, node.id, completed)) return false;
   if (node.kind === "join" && node.join === "all") {
     return (
       active.length > 0 &&
@@ -232,11 +272,17 @@ function failureEnvelope({
   error,
   context,
   terminal = false,
-}: EnvelopeArguments & { error: unknown; terminal?: boolean }): Readonly<WorkflowsNodeEnvelopeV22> {
+  guard = null,
+}: EnvelopeArguments & {
+  error: unknown;
+  terminal?: boolean;
+  guard?: string | null;
+}): Readonly<WorkflowsNodeEnvelopeV22> {
   const failure = {
     type: error instanceof Error ? error.name : "Error",
     message: error instanceof Error ? error.message : String(error),
     ...(terminal ? { terminal: true } : {}),
+    ...(guard ? { guard } : {}),
   };
   const payload = { status: "failed", failure };
   return freezeEnvelope({
@@ -388,6 +434,7 @@ export async function scheduleWorkflowV22({
   verifiedGraphRecords = [],
   admittedMemory = [],
   contextPolicy = {},
+  guardResolved = () => false,
 }: ScheduleV22Options): Promise<Record<string, unknown>> {
   // Stored snapshots validate structurally so newer authoring rules cannot strand a resumed run.
   const workflow = validateWorkflow(suppliedWorkflow, { mode: "snapshot" }) as WorkflowsWorkflowV22;
@@ -410,7 +457,17 @@ export async function scheduleWorkflowV22({
       else completed.set(entry.node_id, Object.freeze(entry));
       continue;
     }
-    if (entry.status === "failed" && entry.attempt < attemptsLimit) {
+    const guard = entry.failure?.guard;
+    if (typeof guard === "string") {
+      if (!guardResolved(guard))
+        throw new Error(guardMessage(entry.node_id, entry.failure?.message));
+      // The undone attempt is set aside, so it neither counts nor blocks a later resume.
+      archiveResolvedGuard(durableRunDir, entry);
+      attempts.set(entry.node_id, entry.attempt - 1);
+      continue;
+    }
+    // A thrown attempt produced no verdict and runs again; a node that finished keeps its result.
+    if (entry.status === "failed" && entry.failure && entry.attempt < attemptsLimit) {
       attempts.set(entry.node_id, entry.attempt);
     } else {
       completed.set(entry.node_id, Object.freeze(entry));
@@ -443,7 +500,7 @@ export async function scheduleWorkflowV22({
       const attempt = (attempts.get(node.id) ?? 0) + 1;
       attempts.set(node.id, attempt);
       emit("node_instance_started", { node_id: node.id, instance_id: node.id, attempt });
-      let terminal = false;
+      let failure: AttemptFailure | null = null;
       try {
         const execution = resolveTier(node.tier ?? "standard", node.id);
         const result = await execute({
@@ -465,10 +522,9 @@ export async function scheduleWorkflowV22({
           context,
         });
       } catch (error) {
+        failure = attemptFailure(error);
         // A wait is resumable and an attempt aborted by a stop is not recorded.
-        if ((error as { workflowWaiting?: unknown } | null)?.workflowWaiting === true) throw error;
-        if (abort.signal.aborted) throw error;
-        terminal = (error as { workflowTerminal?: unknown } | null)?.workflowTerminal === true;
+        if (failure.waiting || (abort.signal.aborted && !failure.guard)) throw error;
         envelope = failureEnvelope({
           runId,
           workflowHash,
@@ -477,7 +533,8 @@ export async function scheduleWorkflowV22({
           attempt,
           error,
           context,
-          terminal,
+          terminal: failure.terminal,
+          guard: failure.guard,
         });
       }
       persistEnvelope(durableRunDir, envelope);
@@ -487,10 +544,16 @@ export async function scheduleWorkflowV22({
         status: envelope.status,
         attempt,
       });
-      // Checkpoints are evaluated once per pass; a resume re-evaluates them.
+      if (failure?.guard) throw new Error(guardMessage(node.id, envelope.failure?.message));
+      // Its process may still be running, so nothing else may start in this worktree.
+      if (failure?.noRetry)
+        throw new Error(`workflow node ${node.id} failed: ${String(envelope.failure?.message)}`);
+      // Only a thrown attempt is retried: a node that finished with status "failed" has given its
+      // verdict, and asking again until it passes would discard its findings. Checkpoints are
+      // evaluated once per pass; a resume re-evaluates them.
       retry =
-        envelope.status === "failed" &&
-        !terminal &&
+        failure !== null &&
+        !failure.terminal &&
         node.kind !== "checkpoint" &&
         attempt < attemptsLimit;
       if (retry) {
@@ -518,6 +581,8 @@ export async function scheduleWorkflowV22({
       now: now(),
     });
     if (outcome.kind === "waiting") {
+      // Asking an open wait again is not another attempt.
+      attempts.set(node.id, attempt - 1);
       emit("wait_open", { node_id: node.id, deadline_at: outcome.deadline_at });
       return { waiting: { node_id: node.id, deadline_at: outcome.deadline_at } };
     }
@@ -593,20 +658,28 @@ export async function scheduleWorkflowV22({
   }
 
   async function mainLoop(): Promise<Record<string, unknown>> {
+    /** Waits already opened in this pass, by node id, with their deadlines. */
+    const open = new Map<string, { node_id: string; deadline_at: string }>();
     while (!completed.has(workflow.terminal_node)) {
       if (stopRequested()) {
         emit("workflow_stopped");
         return { status: "stopped", completed, workflow_digest: workflowHash };
       }
       const disabled = disabledNodes(workflow, completed);
+      // Also true when a resume starts past the node or a condition routed around it.
+      if (through && (completed.has(through) || disabled.has(through)))
+        return { status: "through", completed, workflow_digest: workflowHash };
       if (disabled.has(workflow.terminal_node)) throw cannotProgress();
       const readyNodes = workflow.nodes.filter((node) =>
         ready(workflow, node, completed, disabled),
       );
       if (!readyNodes.length) throw cannotProgress();
-      const wait = readyNodes.find((node) => node.kind === "wait");
-      const writer = readyNodes.find((node) => node.access === "write");
-      const batch = wait ? [wait] : writer ? [writer] : resourceBatch(readyNodes, concurrency);
+      // Waits open at once, so their deadlines start, but they hold up only what depends on them.
+      const waits = readyNodes.filter((node) => node.kind === "wait");
+      const work = readyNodes.filter((node) => node.kind !== "wait");
+      const pollWaits = !work.length || waits.some((node) => !open.has(node.id));
+      const writer = work.find((node) => node.access === "write");
+      const batch = pollWaits ? waits : writer ? [writer] : resourceBatch(work, concurrency);
       // Every batch member settles before any outcome is acted on, so none is abandoned.
       const outcomes = await Promise.allSettled(
         batch.map(async (node) => {
@@ -643,18 +716,21 @@ export async function scheduleWorkflowV22({
       );
       for (const { node, result } of settled) {
         if (result.waiting) {
-          return {
-            status: "waiting",
-            completed,
-            workflow_digest: workflowHash,
-            wait: result.waiting,
-          };
+          open.set(node.id, result.waiting);
+          continue;
         }
+        open.delete(node.id);
         completed.set(node.id, result.envelope);
-        if (through === node.id)
-          return { status: "through", completed, workflow_digest: workflowHash };
+      }
+      if (!work.length && settled.every(({ result }) => result.waiting)) {
+        const [next] = [...open.values()].sort((left, right) =>
+          left.deadline_at.localeCompare(right.deadline_at),
+        );
+        return { status: "waiting", completed, workflow_digest: workflowHash, wait: next };
       }
     }
+    if (through === workflow.terminal_node)
+      return { status: "through", completed, workflow_digest: workflowHash };
     emit("workflow_completed", { node_id: workflow.terminal_node });
     return { status: "completed", completed, workflow_digest: workflowHash };
   }

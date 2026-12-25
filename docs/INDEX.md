@@ -1,27 +1,50 @@
 ---
 status: stable
 owner: core
-last_reviewed: 2026-10-08
+last_reviewed: 2026-12-25
 source_of_truth: README.md
 evidence_links: reference/claims/evidence-index.md
 ---
 
-# Documentation guide
+# RAE documentation
 
-Use the root [README](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/README.md) for purpose, requirements, installation,
-common commands, repository structure, and current limitations.
+RAE runs an agent-written change through a fixed workflow in its own Git
+worktree. It records the evidence, checks it at gates, and stops where a person
+has to decide. Everything runs on your machine; RAE never commits to your branch,
+pushes or deploys.
 
-Start with the pages below; the site navigation covers the complete maintained
-corpus. This is a curated path, not a file listing.
+## Run a change
 
-## Start here
+For developers who want an agent to change their own repository.
 
-1. [Project scope](explanation/overview/project-scope.md)
-2. [Architecture](ARCHITECTURE.md)
-3. [System overview](reference/architecture/system-overview.md)
-4. [Repository map](reference/repo-map.md)
-5. [Umbrella CLI](reference/cli/umbrella.md)
-6. [Choose an execution model](how-to/choose-an-execution-model.md)
+1. Install and check the tools with the [README](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/README.md).
+2. Follow [Autonomous code change](tutorials/autonomous-code-change.md) from the
+   first command to the decision and the report.
+3. Read [Choose an execution model](how-to/choose-an-execution-model.md) before
+   you change providers, checkpoints or workflows.
+4. Keep the [engine runbook](how-to/engine-runbook.md) at hand to stop, resume,
+   recover or clean up a run.
+
+## Run an experiment
+
+For researchers who compare agent workflows on fixed tasks.
+
+1. Read [Experimental method](explanation/science/experimental-method.md) for the
+   design, the statistics and what they cannot show.
+2. Follow [Run an experiment](how-to/run-an-experiment.md) from the preregistered
+   design to the exported evidence.
+3. Check the [limitations](explanation/science/limitations.md) and
+   [threats to validity](explanation/science/threats-to-validity.md) before you
+   report a result.
+
+## Understand the system
+
+- [Project scope](explanation/overview/project-scope.md)
+- [Architecture](ARCHITECTURE.md) and [system overview](reference/architecture/system-overview.md)
+- [Repository map](reference/repo-map.md)
+- [Safety boundaries](reference/invariants/safety-boundaries.md)
+
+The rest of this page lists the maintained pages by type.
 
 ## Tutorials
 
@@ -33,6 +56,7 @@ corpus. This is a curated path, not a file listing.
 
 ## How-to guides
 
+- [Engine runbook](how-to/engine-runbook.md)
 - [Write a contract](how-to/write-a-contract.md)
 - [Add a tool](how-to/add-a-tool.md)
 - [Publish a sanitized profile](how-to/publish-a-sanitized-profile.md)
@@ -62,7 +86,6 @@ corpus. This is a curated path, not a file listing.
 Package-owned command details:
 
 - [Workflow engine](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/packages/engine/README.md)
-- [Engine runbook](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/docs/how-to/engine-runbook.md)
 - [Ralph package](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/packages/ralph/README.md)
 - [Co-author trailer cleaner](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/tools/repo-hygiene/coauthor-trailer-cleaner/README.md)
 

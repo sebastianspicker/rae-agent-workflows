@@ -138,6 +138,21 @@ function assertInsecureConfigurationIsLoopback(config: PlatformConfig) {
     );
 }
 
+/** Routes live at the root and URLs are built by appending to the base, so only an origin works. */
+function publicOrigin(value: string) {
+  const url = new URL(value);
+  if (
+    !["http:", "https:"].includes(url.protocol) ||
+    url.username ||
+    url.password ||
+    url.pathname !== "/" ||
+    url.search ||
+    url.hash
+  )
+    throw new Error("server.publicBaseUrl must be an HTTP(S) origin without path or credentials");
+  return url.origin;
+}
+
 function assertConfigurationTransport(config: PlatformConfig) {
   const publicUrl = config.server.publicBaseUrl ? new URL(config.server.publicBaseUrl) : null;
   if (!config.platform.allowInsecureHttp && publicUrl?.protocol !== "https:") {
@@ -183,6 +198,8 @@ export async function loadConfig(path = process.env.RAE_PLATFORM_CONFIG) {
   assertInsecureConfigurationIsLoopback(parsed);
   assertConfigurationTransport(parsed);
   assertDatabaseTransport(parsed);
+  if (parsed.server.publicBaseUrl)
+    parsed.server.publicBaseUrl = publicOrigin(parsed.server.publicBaseUrl);
   return parsed;
 }
 

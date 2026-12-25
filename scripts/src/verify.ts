@@ -15,6 +15,15 @@ export interface VerificationOptions {
   skipTests: boolean;
   releaseCandidate: boolean;
 }
+const HELP = `Usage: npm run verify -- [options]
+
+  --skip-install       use the installed dependencies
+  --skip-build         use the existing build
+  --skip-docs          do not build the documentation site
+  --skip-tests         do not run the local test suites
+  --release-candidate  require a clean worktree and every step, tests included
+`;
+
 export function parseVerificationOptions(args: readonly string[]): VerificationOptions {
   const allowed = [
     "--skip-install",
@@ -91,12 +100,18 @@ export async function verify(options: VerificationOptions): Promise<void> {
   await npm("--workspace", "@rae/contracts", "run", "build:generator");
   await npm("--workspace", "@rae/contracts", "run", "check:generated");
   await npm("run", "lint");
+  await npm("run", "format:check");
   await npm("run", "check:architecture");
   await npm("run", "check:docs");
+  await npm("run", "check:brand");
+  let suitesSkipped = false;
   if (options.skipTests) console.log("SKIPPED private local test suites (--skip-tests)");
   else {
     console.log("\n> run workspace test suites");
-    await runTestSuites({ skipPlatform: platformSkipped });
+    const skipped = await runTestSuites({ skipPlatform: platformSkipped });
+    suitesSkipped = skipped.length > 0;
+    if (suitesSkipped && options.releaseCandidate)
+      throw new Error(`release candidate requires every test suite:\n${skipped.join("\n")}`);
   }
   await node("scripts/dist/rae.js", "--help");
   await node("scripts/dist/rae.js", "doctor");
@@ -117,13 +132,14 @@ export async function verify(options: VerificationOptions): Promise<void> {
   }
   if (!options.skipDocs) await npm("run", "docs:build");
   console.log(
-    `VERDICT: ${options.skipDocs || options.skipTests || platformSkipped ? "PARTIAL" : "PASS"}`,
+    `VERDICT: ${options.skipDocs || options.skipTests || platformSkipped || suitesSkipped ? "PARTIAL" : "PASS"}`,
   );
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   let options: VerificationOptions | undefined;
   try {
-    options = parseVerificationOptions(process.argv.slice(2));
+    if (process.argv.includes("--help")) process.stdout.write(HELP);
+    else options = parseVerificationOptions(process.argv.slice(2));
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 2;

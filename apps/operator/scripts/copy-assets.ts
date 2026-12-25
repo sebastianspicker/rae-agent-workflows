@@ -17,5 +17,6 @@ cpSync(resolve(sourceRoot, "static", "css"), resolve(outputRoot, "static", "css"
 cpSync(resolve(sourceRoot, "static", "fonts"), resolve(outputRoot, "static", "fonts"), {
   recursive: true,
 });
-cpSync(resolve(sourceRoot, "static", "favicon.svg"), resolve(outputRoot, "static", "favicon.svg"));
+for (const icon of ["favicon.svg", "favicon-hold.svg"])
+  cpSync(resolve(sourceRoot, "static", icon), resolve(outputRoot, "static", icon));
 cpSync(resolve(sourceRoot, "demo", "tour.html"), resolve(outputRoot, "demo", "tour.html"));

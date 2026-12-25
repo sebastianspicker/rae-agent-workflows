@@ -64,20 +64,29 @@ export interface WorkflowRecord {
 export interface OperatorRun {
   id: string;
   project_id?: string;
-  task?: string;
-  branch?: string;
+  task?: string | null;
+  task_full?: string | null;
+  /** Scrubbed engine error of a blocked run; single-run and detail responses only. */
+  blocked_reason?: string | null;
+  branch?: string | null;
   status?: string;
   needs_human_decision?: boolean;
-  current_phase?: string;
+  current_phase?: string | null;
   started_at?: string | null;
   updated_at?: string | null;
   runtime_active?: boolean;
   guarded?: boolean;
-  workspace_mode?: string;
-  workspace_label?: string;
+  workspace_mode?: string | null;
+  workspace_label?: string | null;
   phase_order?: string[];
   completed_gates?: string[];
-  gates?: Array<{ phase?: string; gate_id?: string; status?: string; artifact_ref?: string }>;
+  /** Null while a write phase hides them. */
+  gates?: Array<{
+    phase?: string;
+    gate_id?: string;
+    status?: string;
+    artifact_ref?: string;
+  }> | null;
   evidence?: { present?: number };
   resources?: {
     input?: number | null;
@@ -112,6 +121,8 @@ export interface OperatorState {
   runsCursor: string | null;
   runsHasMore: boolean;
   runsLoadingMore: boolean;
+  runsError: string | null;
+  providerHealth: { provider: string; ok: boolean; detail?: string } | null;
   runId: string | null;
   runDetail: OperatorRun | null;
   detailGeneration: number;
@@ -126,6 +137,7 @@ export interface OperatorState {
   runFilter: string;
   confirmAction: string | null;
   actionPending: boolean;
+  containmentPending: Set<string>;
   runsGeneration: number;
   streamAbort: AbortController | null;
   streamGeneration: number;
@@ -136,6 +148,8 @@ export interface OperatorState {
   workflowProfiles: Array<{ id: string; readiness: string; models?: Record<string, string> }>;
   workflowNodeId: string | null;
   workflowEdgeKey: string | null;
+  workflowGeneration: number;
+  workflowDirty: boolean;
 }
 
 export type OperatorElement = HTMLElement & {

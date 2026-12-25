@@ -186,7 +186,10 @@ async function terminate(
  * After a normal exit, stops background grandchildren that kept the detached process group alive.
  * Returns evidence of the cleanup, or undefined when the group was already gone.
  */
-async function reapBackgroundGroup(child: ChildProcess): Promise<TerminationEvidence | undefined> {
+async function reapBackgroundGroup(
+  child: ChildProcess,
+  closed: () => boolean,
+): Promise<TerminationEvidence | undefined> {
   const pid = child.pid;
   if (pid === undefined || process.platform === "win32" || !groupExists(pid)) return undefined;
   const evidence: SignalEvidence = { group: false, direct: false, failed: false };
@@ -201,7 +204,7 @@ async function reapBackgroundGroup(child: ChildProcess): Promise<TerminationEvid
     reason: "background_group",
     groupTerminationAttempted: evidence.group,
     directTerminationAttempted: evidence.direct,
-    closeObserved: true,
+    closeObserved: closed(),
     groupAbsentObserved: gone,
     containmentUncertain: evidence.failed || !gone,
   };
@@ -270,6 +273,7 @@ export async function runBoundedProcess(
   });
   if (child.pid !== undefined && process.platform !== "win32") trackedGroups.add(child.pid);
   let closed = false;
+  let exitedAt: number | undefined;
   let spawnError: Error | undefined;
   let requestedReason: TerminationEvidence["reason"] | undefined;
   let resolveClosed: (() => void) | undefined;
@@ -278,6 +282,9 @@ export async function runBoundedProcess(
   });
   child.once("error", (error) => {
     spawnError = error;
+  });
+  child.once("exit", () => {
+    exitedAt = performance.now();
   });
   child.once("close", () => {
     closed = true;
@@ -302,16 +309,39 @@ export async function runBoundedProcess(
     requestedReason ??= "timeout";
   }, request.timeoutMs);
   timer.unref();
-  while (!closed && !requestedReason) await Promise.race([closedPromise, delay(10)]);
+  // `close` waits for everyone who holds the output pipes. Once the child itself has exited, a
+  // background process it left behind gets a short grace, not the rest of the time limit.
+  const heldByBackground = (): boolean =>
+    exitedAt !== undefined &&
+    performance.now() - exitedAt > TERMINATION_GRACE_MS &&
+    child.pid !== undefined &&
+    process.platform !== "win32" &&
+    groupExists(child.pid);
+  while (!closed && !requestedReason && !heldByBackground())
+    await Promise.race([closedPromise, delay(10)]);
   clearTimeout(timer);
   request.signal?.removeEventListener("abort", requestAbort);
   const termination = requestedReason
     ? await terminate(child, requestedReason, () => closed)
     : undefined;
-  const backgroundCleanup =
-    !requestedReason && closed ? await reapBackgroundGroup(child) : undefined;
+  let backgroundCleanup = termination ? undefined : await reapBackgroundGroup(child, () => closed);
   if (!closed) await Promise.race([closedPromise, delay(TERMINATION_GRACE_MS)]);
+  // The group can end on its own just before it is reaped; an open pipe still needs a record.
+  if (!closed && !termination)
+    backgroundCleanup ??= {
+      reason: "background_group",
+      groupTerminationAttempted: false,
+      directTerminationAttempted: false,
+      closeObserved: false,
+      groupAbsentObserved: true,
+      containmentUncertain: true,
+    };
   if (child.pid !== undefined) trackedGroups.delete(child.pid);
+  if (backgroundCleanup) {
+    // Without `close` some process outside the group still holds the output pipes.
+    backgroundCleanup.closeObserved = closed;
+    if (!closed) backgroundCleanup.containmentUncertain = true;
+  }
   if (!closed) {
     child.stdin?.destroy();
     child.stdout?.destroy();

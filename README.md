@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/rae-lockup-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/brand/rae-lockup-light.svg">
-    <img alt="RAE: Reliable Agentic Engineering" src="docs/assets/brand/rae-lockup-light.svg" width="820">
+    <img alt="RAE: Reliable Agentic Engineering" src="docs/assets/brand/rae-lockup-light.svg" width="480">
   </picture>
 </p>
 
@@ -73,39 +73,31 @@ user's behalf. The custom command provider is an unsandboxed test integration,
 not an operational backend. OpenCode writes require an isolated RAE worktree
 and the supported macOS Seatbelt boundary.
 
-## Screenshot tour
+## The console and the CLI
 
-These are deterministic CLI captures and sanitized operator fixtures, not
-evidence from a live run.
+The console shows one run at a time: the task, the pending decision if there is
+one, and the recorded steps with their gates and evidence. A workflow editor for
+revision-controlled workflows is on the same page. This capture uses fixture data,
+not a live run:
 
-The command surface prints the supported entry points and their arguments:
+![Console with a run that waits for a release decision](apps/operator/docs/screenshots/run-decision-desktop.png)
 
-![RAE umbrella CLI command map](docs/assets/screenshots/rae-cli.svg)
+The command line starts with `npm run rae -- --help`. The commands used most:
 
-The agent help surface shows the sandbox and provider boundaries and the
-`--checkpoint-policy` modes:
+| Command | Purpose |
+| --- | --- |
+| `agent run`, `agent resume` | Run a change, or continue it after a decision |
+| `agent status`, `agent stop` | Inspect or stop a run |
+| `agent resolve-checkpoint` | Approve, reject or escalate |
+| `operator serve` | Start the console |
+| `experiment` | Run preregistered experiments |
+| `doctor` | Check Node and the compiled packages |
 
-- `before-mutation`: the `agent run` default; pauses for a human decision before
-  the first writer.
-- `before-mutation-and-ship`: also pauses at the release checkpoint before
-  completion.
-- `none`: never pauses.
+`--checkpoint-policy` decides where a run pauses for a person:
 
-Runs started from the operator console use `before-mutation-and-ship`. The
-capture is regenerated from the CLI and may lag the current help text:
-
-![RAE autonomous agent safety defaults](docs/assets/screenshots/rae-agent-safety.svg)
-
-The loopback operator renders run state, gates, evidence references, and human
-checkpoints. Its workflow editor authors revision-controlled workflows with
-synchronized Loop, Graph, Analyze, and JSON views, a pinned active revision and
-digest, and an inspector for budgets, loop bounds, and gate flags.
-
-![Operator workflow editor, desktop fixture](apps/operator/docs/screenshots/evidence-dossier-desktop.png)
-
-The same editor reflows for narrow windows:
-
-![Operator workflow editor, mobile fixture](apps/operator/docs/screenshots/evidence-dossier-mobile.png)
+- `before-mutation`: before the first writer; the `agent run` default.
+- `before-mutation-and-ship`: also before completion; the console default.
+- `none`: never.
 
 Try the [static Pages demo](https://sebastianspicker.github.io/rae-agent-workflows/) to click
 through the interface against an in-browser mock. It has no repository or

@@ -1,6 +1,15 @@
 /** Collects run evidence, evaluates acceptance checks and builds schema-valid trial records. */
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { resolve } from "node:path";
+import {
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
 import type {
   ExperimentsExperimentV1DefsArm,
   ExperimentsTaskSuiteV1DefsCheck,
@@ -228,9 +237,15 @@ async function evaluateCommand(
 ): Promise<CheckResult> {
   // Sealed allowlist: acceptance commands import agent-written code, so they must never see
   // provider credentials or proxy settings. An empty credential list selects the sealed set.
+  // They are not sandboxed; the throwaway HOME only keeps the real one out of their environment.
   const env = minimalChildEnvironment(process.env, workspaceRoot, []);
+  env.HOME = mkdtempSync(join(tmpdir(), "rae-check-home-"));
+  delete env.CODEX_HOME;
   const [name, ...args] = check.command;
-  const executable = executableFromPath(name, env);
+  // A name with a separator is relative to the workspace, not looked up on PATH.
+  const local = name.includes("/") && !isAbsolute(name);
+  const target = local ? containedPath(workspaceRoot, name) : name;
+  const executable = target === null ? null : executableFromPath(target, env);
   if (!executable) throw new Error(`acceptance command not found: ${name}`);
   const result = await io.spawn({
     command: executable,
@@ -419,7 +434,8 @@ function measurementsSection(input: TrialRecordInput): ExperimentsTrialRecordV1[
 function outcomeSection(input: TrialRecordInput): ExperimentsTrialRecordV1["outcome"] {
   const status = input.result?.status;
   const reached = status !== undefined && SHIP_STATES.has(status);
-  const acceptance = input.status === "completed" ? (input.acceptance ?? null) : null;
+  // Callers pass results only when evaluation finished, also if archiving failed afterwards.
+  const acceptance = input.acceptance ?? null;
   const requireAll = input.task.acceptance.require_all ?? true;
   const acceptancePass =
     acceptance === null
@@ -428,7 +444,7 @@ function outcomeSection(input: TrialRecordInput): ExperimentsTrialRecordV1["outc
         ? acceptance.every((check) => check.passed)
         : acceptance.some((check) => check.passed);
   const hasDefects = (input.task.seeded_defects ?? []).length > 0;
-  const seeded = input.status === "completed" ? (input.seededDefects ?? null) : null;
+  const seeded = input.seededDefects ?? null;
   const shipped =
     !hasDefects || seeded === null
       ? null

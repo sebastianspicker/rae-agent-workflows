@@ -8,7 +8,7 @@ import {
 } from "@rae/engine";
 import { z } from "zod";
 import { loadProjectMap } from "./project-map.js";
-import { prepareHostedAttempt } from "./attempt-runtime.js";
+import { hostedRuntimeProblem, prepareHostedAttempt } from "./attempt-runtime.js";
 import { createHostedStaging } from "./hosted-staging.js";
 import { CLAIM_ID_PATTERN, type Claim } from "./store-types.js";
 import type { ClaimContext } from "./worker.js";
@@ -163,6 +163,10 @@ function closeStaging(staging: ReturnType<typeof createHostedStaging>, failed: b
 
 export function doctorLocalClaimExecutor({ projectMapFile }: ExecutorOptions) {
   const projects = loadProjectMap(projectMapFile);
+  const problems = [...projects.values()].flatMap(
+    (project) => hostedRuntimeProblem(project.root) ?? [],
+  );
+  if (problems.length) throw new Error(problems.join("; "));
   const surfaces: Array<{ projectId: string; capabilitySet: string; effectiveSurface: unknown }> =
     [];
   for (const [projectId, project] of projects) {

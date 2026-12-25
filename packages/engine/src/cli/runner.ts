@@ -66,7 +66,34 @@ function assertSafeKey(key: string, label: string): void {
   }
 }
 
-function parseOptions(argv: string[]): ParsedOptions {
+const COMMAND_OPTIONS = new Map<string, readonly string[]>([
+  ["start-phase", ["run-id", "phase"]],
+  ["end-phase", ["run-id", "phase", "status"]],
+  ["record-artifact", ["run-id", "phase", "artifact-ref", "action"]],
+  ["record-gate", ["run-id", "phase", "status", "gate-id", "artifact-ref", "gate-file"]],
+  ["record-review-state", ["run-id", "state", "status", "note"]],
+  ["summarize-run", ["run-id", "format", "output"]],
+  ["summarize-progress", ["run-id", "format", "output"]],
+  ["doctor", []],
+  [
+    "run-stage",
+    [
+      "run-id",
+      "phase",
+      "config-id",
+      "taskset",
+      "task-id",
+      "test-case-id",
+      "artifact-ref",
+      "schema-ref",
+      "input-artifact",
+      "gate-status",
+    ],
+  ],
+]);
+
+function parseOptions(command: string, argv: string[]): ParsedOptions {
+  const allowed = new Set(["project-root", ...(COMMAND_OPTIONS.get(command) ?? [])]);
   const out = Object.create(null) as ParsedOptions;
   out._ = [];
   for (let i = 0; i < argv.length; i++) {
@@ -74,16 +101,25 @@ function parseOptions(argv: string[]): ParsedOptions {
     if (token.startsWith("--")) {
       const key = token.slice(2);
       assertSafeKey(key, "option name");
-      const next = argv[i + 1];
-      if (next && !next.startsWith("--")) {
-        out[key] = next;
-        i++;
-      } else {
-        out[key] = true;
+      if (key.startsWith("project-root=")) {
+        out["project-root"] = key.slice("project-root=".length);
+        continue;
       }
+      if (key === "help") {
+        out.help = true;
+        continue;
+      }
+      if (!allowed.has(key)) throw badInput(`unknown option --${key} for ${command}`);
+      const next = argv[i + 1];
+      // A note is free text and may start with dashes.
+      if (!next || (next.startsWith("--") && key !== "note")) {
+        throw badInput(`missing value for --${key}`);
+      }
+      out[key] = next;
+      i++;
       continue;
     }
-    out._.push(token);
+    throw badInput(`unexpected argument ${token}`);
   }
   return out;
 }
@@ -247,6 +283,7 @@ function executeStageLocked(
   { runId, phase, configId, options, root }: StageArguments,
 ): Record<string, unknown> {
   ensureStateForRun(state, runId);
+  ensureRunDirs(runId, root);
   assertPhaseReady(state, phase);
   appendRunStartIfMissing(runId, state, root);
   const context = stageTaskContext({ phase, configId, options, state });
@@ -323,7 +360,6 @@ function executeStageLocked(
 function runStage(options: CommandOptions): void {
   const { runId, phase, configId } = stageOptions(options);
   const root = resolveWorkspaceRootForRun(runId);
-  ensureRunDirs(runId, root);
   const result = withLockedState(root, (state) =>
     executeStageLocked(state, { runId, phase, configId, options, root }),
   );
@@ -368,13 +404,6 @@ function main(): void {
     return;
   }
 
-  const options = parseOptions(rest);
-  if (options["project-root"]) {
-    const projectRoot = options["project-root"];
-    if (typeof projectRoot !== "string") throw badInput("--project-root requires a path");
-    activateWorkspaceRoot(projectRoot);
-  }
-
   assertSafeKey(command, "command");
   const handler = COMMANDS.get(command);
   if (!handler) {
@@ -382,6 +411,13 @@ function main(): void {
       `unknown command: ${command}. Available commands: ${[...COMMANDS.keys()].join(", ")}`,
     );
   }
+  const options = parseOptions(command, rest);
+  if (options.help) {
+    printUsage();
+    return;
+  }
+  const projectRoot = options["project-root"];
+  if (typeof projectRoot === "string") activateWorkspaceRoot(projectRoot);
   handler(options);
 }
 

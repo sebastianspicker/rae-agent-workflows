@@ -414,7 +414,7 @@ function addRegisteredWorktreeRoots(candidateRoots: Set<string>, gitTopLevel: st
   }
 }
 
-function discoverWorkspaceCandidateRoots(root: string): Set<string> {
+export function discoverWorkspaceCandidateRoots(root: string): Set<string> {
   const gitTopLevel = findGitTopLevel(root);
   const candidateRoots = new Set<string>();
   addNestedWorktreeRoots(candidateRoots, gitTopLevel);

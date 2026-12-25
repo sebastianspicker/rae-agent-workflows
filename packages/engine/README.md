@@ -106,8 +106,9 @@ describes them.
 `RAE_STATE_HOME` relocates the runner-owned guard state; an invalid or
 group-writable location is rejected, not ignored. Run budgets
 (`budgets.max_wall_clock_seconds`, `budgets.max_provider_attempts`) end a run as
-`repair-exhausted` with the budget as reason. A SIGTERM or SIGINT to a
-worker aborts its provider and kills the provider process group.
+`repair-exhausted` with the budget as reason. SIGINT, SIGTERM and SIGHUP stop a
+run in order; a second signal ends it at once. A worker whose runner is gone
+stops its provider by itself.
 
 The ten-stage v1 engine remains for existing v1 resumes and explicit
 `--legacy-linear` runs. Workflow 2.2 is a separate experimental local

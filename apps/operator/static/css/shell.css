@@ -1,250 +1,124 @@
-/* Application frame: demo notice, top bar, session state and view modes. */
+/* Demo notice, top bar, and the list and run views. */
 
 .demo-disclaimer {
-  margin: 0;
   padding: var(--s2) var(--gutter);
-  border-bottom: 1px solid var(--hold);
-  background: var(--hold-wash);
-  color: var(--ink);
-  font-size: var(--t-xs);
-  line-height: 1.45;
-}
-
-.demo-disclaimer a {
-  color: inherit;
-  font-weight: 500;
-}
-
-/* ---------- Top bar ---------- */
-
-.topbar {
-  position: sticky;
-  top: 0;
-  z-index: 20;
-  display: grid;
-  /* The find region keeps at least 10rem; the nav gives way first and wraps. */
-  grid-template-columns: auto minmax(10rem, 1fr) auto minmax(0, max-content);
-  grid-template-areas: "brand find session nav";
-  align-items: center;
-  gap: var(--s5);
-  min-height: var(--topbar-h);
-  padding: var(--s2) var(--gutter);
-  border-bottom: var(--hair);
-  background: var(--bg);
-}
-
-.brand {
-  grid-area: brand;
-  display: flex;
-  align-items: center;
-  gap: var(--s2);
-  white-space: nowrap;
-}
-
-.mark {
-  width: 1.625rem;
-  height: 1.625rem;
-}
-
-.brand__name {
-  font-family: var(--mono);
-  font-size: var(--t-md);
-  font-weight: 600;
-  letter-spacing: 0.12em;
-}
-
-.brand__product {
-  padding-left: var(--s2);
-  border-left: var(--hair);
-  color: var(--mute);
-  font-family: var(--mono);
-  font-size: var(--t-xs);
-  letter-spacing: var(--track-label);
-  text-transform: uppercase;
-}
-
-.topbar__find {
-  grid-area: find;
-  display: flex;
-  align-items: center;
-  gap: var(--s2);
-  min-width: 0;
-}
-
-.project-switcher {
-  position: relative;
-  display: flex;
-  align-items: center;
-  min-width: 0;
-  width: min(20rem, 100%);
-  color: var(--ink);
+  background: var(--sunk);
   font-size: var(--t-sm);
 }
 
-.project-switcher__k {
-  position: absolute;
-  left: var(--s3);
-  color: var(--mute);
-  font-family: var(--mono);
-  font-size: var(--t-2xs);
-  letter-spacing: var(--track-label);
-  text-transform: uppercase;
-  pointer-events: none;
+.topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2) var(--s4);
+  min-height: var(--topbar-h);
+  padding: var(--s2) var(--gutter);
+  border-bottom: 1px solid var(--line);
+}
+
+.wordmark {
+  width: auto;
+  height: 1.375rem;
+  fill: currentColor;
+  stroke: none;
+}
+
+.project-switcher {
+  flex: 0 1 18rem;
+  min-width: 8rem;
 }
 
 .project-switcher select {
-  padding-left: 3.25rem;
-  font-family: var(--mono);
-  font-size: var(--t-xs);
-  border-color: var(--line);
-  background-color: transparent;
+  margin: 0;
+  border-color: transparent;
+  font-weight: 600;
 }
 
-.command-search {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: var(--s2);
-  height: var(--control-h);
-  padding: 0 var(--s3);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  color: var(--mute);
-  transition:
-    border-color var(--dur-fast) var(--ease),
-    color var(--dur-fast) var(--ease);
-}
-
-.command-search:hover,
-.command-search[aria-expanded="true"] {
-  border-color: var(--line-strong);
-  color: var(--ink);
-}
-
-.topbar__session {
-  grid-area: session;
-  display: flex;
-  align-items: center;
-  gap: var(--s3);
+.project-switcher select:hover {
+  border-color: var(--edge);
 }
 
 .session-state {
   display: flex;
   align-items: center;
   gap: var(--s2);
-  white-space: nowrap;
-}
-
-.session-state > span:last-child {
-  display: grid;
-  line-height: 1.25;
+  color: var(--ink-2);
+  font-size: var(--t-sm);
 }
 
 .session-state strong {
-  font-size: var(--t-xs);
-  font-weight: 500;
+  font-weight: 400;
 }
 
 .session-state small {
-  color: var(--mute);
-  font-family: var(--mono);
-  font-size: var(--t-2xs);
-}
-
-.session-state__dot {
-  width: 0.5rem;
-  height: 0.5rem;
-  background: var(--hold);
-}
-
-.session-state[data-state="connecting"] .session-state__dot {
-  animation: breathe 1.6s var(--ease) infinite alternate;
-}
-
-.session-state[data-state="connected"] .session-state__dot {
-  background: var(--proof);
-}
-
-.session-state[data-state="error"] .session-state__dot {
-  background: var(--fault);
-}
-
-.session-state[data-state="error"] strong {
-  color: var(--fault);
-}
-
-@keyframes breathe {
-  to {
-    opacity: 0.25;
-  }
-}
-
-.theme-half {
-  fill: currentColor;
-}
-
-.topbar__nav {
-  grid-area: nav;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: var(--s2) var(--s3);
-  padding-left: var(--s5);
-  border-left: var(--hair);
-}
-
-.nav-link {
-  height: var(--control-h);
-  padding: 0 var(--s2);
-  color: var(--ink-2);
-  font-weight: 500;
-  text-decoration: underline;
-  text-decoration-color: var(--line-strong);
-  text-underline-offset: 0.35em;
-  white-space: nowrap;
-}
-
-.nav-link:hover {
-  color: var(--ink);
-  text-decoration-color: currentColor;
-}
-
-body[data-run-view="list"] .nav-link {
-  color: var(--ink);
-  text-decoration-color: var(--trace);
-  text-decoration-thickness: 2px;
-}
-
-/* ---------- Body and view modes ---------- */
-
-.body {
-  width: 100%;
-  max-width: var(--measure);
-  margin: 0 auto;
-  padding: var(--s5) var(--gutter) var(--s8);
-}
-
-/* The skip-link target is a landmark for focus, not a control: no ring. */
-.body:focus {
-  outline: none;
-}
-
-/* Until runs load, only the catalogue (with its loading line) is shown. */
-body:not([data-run-view]) .workspace,
-body[data-run-view="list"] .workspace,
-body[data-run-view="selected"] .index {
   display: none;
 }
 
-/* Wide windows keep the catalogue beside the record in both views. */
-@media (min-width: 90rem) {
-  body[data-run-view] .body {
+.session-state__dot {
+  width: 0.625rem;
+  height: 0.625rem;
+  border: 2px solid var(--edge);
+}
+
+.session-state[data-state="connected"] .session-state__dot {
+  border-color: var(--pass);
+  background: var(--pass);
+}
+
+.session-state[data-state="error"] {
+  color: var(--fail);
+}
+
+.session-state[data-state="error"] .session-state__dot {
+  border-color: var(--fail);
+  background: var(--fail);
+}
+
+.session-state[data-state="error"] :is(strong, small) {
+  display: inline;
+  color: inherit;
+  font-weight: 600;
+}
+
+.topbar__nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s1);
+  margin-left: auto;
+}
+
+.topbar__nav .btn--primary {
+  margin-left: var(--s2);
+}
+
+.body:focus {
+  outline: none;
+  box-shadow: none;
+}
+
+.workspace {
+  min-width: 0;
+  max-width: 68rem;
+  padding: var(--s6) var(--gutter) var(--s7);
+}
+
+/* Until runs load, only the catalogue with its loading line is shown. */
+body:not([data-run-view]) .workspace,
+body[data-run-view="list"] .workspace,
+body[data-run-view="selected"] .index,
+body[data-run-view="workflow"] .index,
+body:not([data-run-view="workflow"]) #workflow-section,
+body[data-run-view="workflow"] :is(#workspace-empty, #run-content, #toggle-search) {
+  display: none;
+}
+
+/* From 64rem the list stays beside the run, so switching views is unnecessary. */
+@media (min-width: 64rem) {
+  .body {
     display: grid;
-    grid-template-columns: minmax(17rem, 21rem) minmax(0, 1fr);
-    align-items: start;
-    gap: var(--s5);
-    max-width: 120rem;
+    grid-template-columns: 19rem minmax(0, 1fr);
+    min-height: calc(100vh - var(--topbar-h));
   }
 
   body[data-run-view="list"] .workspace,
@@ -252,150 +126,81 @@ body[data-run-view="selected"] .index {
     display: block;
   }
 
-  body[data-run-view] .index {
-    position: sticky;
-    top: calc(var(--topbar-h) + var(--s5));
-    max-height: calc(100dvh - var(--topbar-h) - var(--s6));
-    overflow-y: auto;
-    border: var(--hair);
-    border-radius: var(--radius);
-    background: var(--surface);
+  .index {
+    border-right: 1px solid var(--line);
+  }
+
+  .workspace {
+    padding-inline: var(--s7);
+  }
+
+  body:not([data-run-view="workflow"]) #all-runs-button {
+    display: none;
+  }
+
+  /* The editor takes the whole width; the run list would leave its canvas too narrow. */
+  body[data-run-view="workflow"] .body {
+    display: block;
+  }
+
+  body[data-run-view="workflow"] .workspace {
+    max-width: none;
   }
 }
-
-/* ---------- Pending decisions ---------- */
-
-.decisions-pending {
-  border-color: var(--hold);
-  background: var(--hold-wash);
-  color: var(--hold);
-  white-space: nowrap;
-}
-
-.decisions-pending:hover:not(:disabled) {
-  border-color: var(--hold);
-}
-
-/* ---------- Empty workspace ---------- */
 
 .workspace-empty {
   display: grid;
   justify-items: start;
-  gap: var(--s3);
+  gap: var(--s4);
   max-width: 34rem;
-  padding: var(--s8) 0;
-}
-
-.workspace-empty__trace {
-  width: 4rem;
-  height: 2.5rem;
-  margin-bottom: var(--s3);
-  color: var(--line-strong);
-  stroke-width: 2;
 }
 
 .workspace-empty h1 {
-  font-size: var(--t-xl);
-  font-weight: 600;
-  letter-spacing: -0.01em;
-}
-
-.workspace-empty p {
-  color: var(--ink-2);
-  font-size: var(--t-md);
-}
-
-.workspace-empty .btn {
-  margin-top: var(--s3);
-}
-
-/* ---------- Narrow windows: two compact rows, not a collapsed desktop bar ---------- */
-
-@media (max-width: 64rem) {
-  .brand__product,
-  .command-search__label,
-  .command-search kbd,
-  .session-state small {
-    display: none;
-  }
-
-  .topbar {
-    gap: var(--s4);
-  }
-
-  .topbar__nav {
-    padding-left: var(--s4);
-  }
+  font-size: var(--t-2xl);
 }
 
 @media (max-width: 47.5rem) {
   .topbar {
-    position: static;
-    grid-template-columns: minmax(10rem, 1fr) minmax(0, max-content);
-    grid-template-areas:
-      "brand session"
-      "find nav";
-    gap: var(--s2) var(--s3);
-    padding-block: var(--s2) var(--s3);
+    gap: var(--s1) var(--s2);
   }
 
+  /* Mark and repository share the first row, the actions take the second. */
   .project-switcher {
-    width: 100%;
-  }
-
-  .project-switcher__k {
-    display: none;
-  }
-
-  .project-switcher select {
-    padding-left: 0.65rem;
-  }
-
-  .command-search {
-    width: var(--control-h);
-    justify-content: center;
-    padding: 0;
+    flex: 1 1 0;
+    margin-left: var(--s3);
   }
 
   .topbar__nav {
-    gap: var(--s2);
-    padding-left: 0;
-    border-left: 0;
+    flex: 1 0 100%;
+    justify-content: flex-end;
+    gap: 0;
   }
 
-  /* Only the count shows; the button's aria-label carries "N decisions pending". */
-  .decisions-pending__label {
-    display: none;
-  }
-
-  .decisions-pending {
-    min-width: var(--control-h);
-    justify-content: center;
+  .topbar__nav .btn {
     padding-inline: var(--s2);
   }
 
-  .new-run {
-    width: var(--control-h);
-    padding: 0;
+  .topbar__nav .btn--primary {
+    padding-inline: var(--s3);
   }
 
-  .new-run span {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
+  .topbar__nav kbd,
+  .decisions-pending__label,
+  .session-state[data-state="connected"],
+  body[data-run-view="selected"] #toggle-search,
+  body[data-run-view="list"] #all-runs-button {
+    display: none;
   }
 
-  .body {
-    padding-top: var(--s5);
+  .workspace {
+    padding-top: var(--s4);
   }
+}
 
-  .workspace-empty {
-    padding: var(--s6) 0;
-  }
-
-  .workspace-empty h1 {
-    font-size: var(--t-lg);
+/* The narrowest windows fit the four actions on one row only without the extra margin. */
+@media (max-width: 22rem) {
+  .topbar__nav .btn--primary {
+    margin-left: 0;
+    padding-inline: var(--s2);
   }
 }

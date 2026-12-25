@@ -1,6 +1,7 @@
 /** Facade for contained OpenCode execution, identity, and doctor checks. */
 import { spawnSync } from "node:child_process";
 import { realpathSync, rmSync } from "node:fs";
+import { minimalChildEnvironment } from "./agent-provider-runtime.js";
 import { assertEffectiveConfiguration, permissionSurface } from "./opencode-policy.js";
 import {
   executableFromPath,
@@ -63,12 +64,14 @@ interface PreparedDoctorRuntime {
   runtime: OpenCodeRuntime;
 }
 
+const NEWEST_OPENCODE_MAJOR = 1;
+
 export function opencodeVersion(options: OpenCodeVersionOptions = {}): OpenCodeRuntimeIdentity {
   const env = options.env ?? process.env,
     executable = executableFromPath("opencode", env);
   if (!executable) throw new Error("OpenCode CLI is not available on PATH");
   const proc = spawnSync(executable, ["--version"], {
-    env,
+    env: minimalChildEnvironment(env, process.cwd(), []),
     encoding: "utf8",
     timeout: 10_000,
     maxBuffer: 1024 * 1024,
@@ -76,9 +79,16 @@ export function opencodeVersion(options: OpenCodeVersionOptions = {}): OpenCodeR
   });
   const error = processFailure("OpenCode version probe", proc);
   if (error) throw error;
-  const version = String(proc.stdout).trim();
-  if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version))
+  const version = String(proc.stdout)
+    .trim()
+    .replace(/^opencode\s+v?/i, "");
+  const major = /^(\d+)\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.exec(version)?.[1];
+  if (major === undefined)
     throw new Error(`OpenCode returned an invalid version: ${version || "empty"}`);
+  if (Number(major) > NEWEST_OPENCODE_MAJOR)
+    throw new Error(
+      `OpenCode ${version} is not supported: later versions than ${NEWEST_OPENCODE_MAJOR}.x changed the command line and the configuration output that RAE checks. Install a ${NEWEST_OPENCODE_MAJOR}.x release or use --provider codex`,
+    );
   return runtimeIdentity(executable, version);
 }
 function assertEligibility(options: OpenCodePhaseOptions): void {

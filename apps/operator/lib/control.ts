@@ -1,6 +1,6 @@
 /** Owns the one active local run and exposes only bounded operator mutations. */
 import { randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { resolve } from "node:path";
 import { existsSync, readdirSync, readFileSync, unlinkSync } from "node:fs";
 import {
@@ -8,6 +8,8 @@ import {
   autonomousEntrypoint,
   ensureRuntimeStateReadable,
   executionRuntimeCwd,
+  inspectRuntimeStateGuard,
+  lockOwnerAlive,
   minimalChildEnvironment,
   pipelineInitEntrypoint,
   readOperatorControl,
@@ -55,6 +57,12 @@ interface OwnedRun {
   project: OperatorProject;
   runId: string | null;
   baselineIds: Set<string>;
+  /** Directories whose new entries show that the child has begun recording its run. */
+  watched: Array<{ directory: string; baseline: ReadonlySet<string> }>;
+  /** The run this child works on, once known. */
+  run?: InternalRun;
+  /** The run's engine lock has named this child. */
+  lockConfirmed?: boolean;
   startedAt: number;
   stderr: string;
   processGroup: boolean;
@@ -316,7 +324,8 @@ export class RunController {
     project: OperatorProject,
     argv: string[],
     baselineIds: Set<string> = new Set(),
-    knownRunId: string | null = null,
+    known: InternalRun | null = null,
+    watched: OwnedRun["watched"] = [],
   ): OwnedRun {
     this.#assertIdle();
     const child = this.spawnFn(process.execPath, [AUTONOMOUS, ...argv], {
@@ -331,8 +340,10 @@ export class RunController {
       child,
       projectId: project.id,
       project,
-      runId: knownRunId,
+      runId: known?.id ?? null,
+      ...(known ? { run: known } : {}),
       baselineIds,
+      watched,
       startedAt: Date.now(),
       stderr: "",
       processGroup: this.usesNativeSpawn && process.platform !== "win32",
@@ -364,7 +375,7 @@ export class RunController {
         owned.exitCode = code ?? null;
         for (const timer of owned.timers ?? []) clearTimeout(timer);
         owned.timers = [];
-        if (owned.interruptRun) this.#finalizeInterrupt(owned);
+        this.#finalizeExit(owned);
       } catch (error) {
         const message = errorMessage(error);
         console.error(`operator exit handling failed: ${sanitizeLogText(message)}`);
@@ -377,17 +388,25 @@ export class RunController {
     return owned;
   }
 
-  #finalizeInterrupt(owned: OwnedRun): void {
-    const run = owned.interruptRun;
+  /** Records `interrupted` after an interrupt, or when the child died while its run was running. */
+  #finalizeExit(owned: OwnedRun): void {
+    const interrupted = owned.interruptRun !== undefined;
+    const run = owned.interruptRun ?? owned.run;
     if (!run) return;
+    // A clean exit has recorded its own outcome; `running` then means a decision just made.
+    if (!interrupted && owned.exitCode === 0) return;
     try {
       ensureRuntimeStateReadable(run.workspaceRoot, { expectedRunId: run.id });
     } catch (error) {
       owned.stderr = `${owned.stderr}\n${errorMessage(error)}`.trim().slice(-4096);
       return;
     }
-    const lockPath = resolve(run.workspaceRoot, ".pipeline", "runs", run.id, "autonomous.lock");
-    if (existsSync(lockPath)) {
+    const lockPath = engineLockPath(run);
+    const ours = lockPid(run) === owned.child.pid;
+    // Another live process holds the run now, so its state is not ours to end.
+    if (!ours && lockOwnerAlive(lockPath)) return;
+    if (!interrupted && !ours && !owned.lockConfirmed) return;
+    if (interrupted && existsSync(lockPath)) {
       try {
         const lock = JSON.parse(readFileSync(lockPath, "utf8"));
         if (lock.pid === owned.child.pid) unlinkSync(lockPath);
@@ -396,18 +415,15 @@ export class RunController {
       }
     }
     const current = readOperatorControl(run.id, run.workspaceRoot);
-    if (["running", "waiting", "stop-requested"].includes(String(current.status ?? ""))) {
+    const unfinished = interrupted ? ["running", "waiting", "stop-requested"] : ["running"];
+    if (unfinished.includes(String(current.status ?? ""))) {
       setRunStatus(run.id, "interrupted", run.workspaceRoot, {
         stop_requested: false,
         interrupted_at: new Date().toISOString(),
       });
       appendTraceEvent(
         run.id,
-        {
-          event: "run_interrupted",
-          phase: run.current_phase ?? "arm",
-          status: "interrupted",
-        },
+        { event: "run_interrupted", phase: tracePhase(run), status: "interrupted" },
         run.workspaceRoot,
       );
     }
@@ -428,16 +444,20 @@ export class RunController {
 
   async refreshOwnership(): Promise<string | null> {
     const owned = this.owned;
-    if (!this.#ownedActive() || !owned || owned.runId) return this.ownedRunId;
-    const candidates = (await this.discoverRunsFn(owned.project)).filter(
-      (run) => !owned.baselineIds.has(run.id),
+    if (!this.#ownedActive() || !owned) return this.ownedRunId;
+    if (owned.runId) {
+      if (owned.run && !owned.lockConfirmed)
+        owned.lockConfirmed = lockPid(owned.run) === owned.child.pid;
+      return this.ownedRunId;
+    }
+    // Only the lock proves which run is ours: a terminal can record one at the same moment.
+    const mine = (await this.discoverRunsFn(owned.project)).find(
+      (run) => !owned.baselineIds.has(run.id) && lockPid(run) === owned.child.pid,
     );
-    // Several new runs can appear at once; the one locked by our child is ours.
-    const mine =
-      candidates.find((run) => lockPid(run) === owned.child.pid) ??
-      (candidates.length === 1 ? candidates[0] : undefined);
     if (mine && !owned.runId) {
       owned.runId = mine.id;
+      owned.run = mine;
+      owned.lockConfirmed = true;
       owned.discovered = true;
     }
     return this.ownedRunId;
@@ -454,13 +474,9 @@ export class RunController {
   }
 
   #hasNewRunDirectory(owned: OwnedRun): boolean {
-    try {
-      return readdirSync(resolve(owned.project.root, ".pipeline", "runs")).some(
-        (id) => !owned.baselineIds.has(id),
-      );
-    } catch {
-      return false;
-    }
+    return owned.watched.some(({ directory, baseline }) =>
+      directoryEntries(directory).some((id) => !baseline.has(id)),
+    );
   }
 
   /**
@@ -498,6 +514,11 @@ export class RunController {
     this.#assertNoProjectCleanup(project);
     const baselineIds = new Set((await this.discoverRunsFn(project)).map((run) => run.id));
     this.#assertNoProjectCleanup(project); // re-check after the last await, before spawning
+    const runsDirectory = resolve(project.root, ".pipeline", "runs");
+    const watched = [{ directory: runsDirectory, baseline: baselineIds }];
+    const worktrees = runWorktreeDirectory(project.root);
+    if (worktrees)
+      watched.push({ directory: worktrees, baseline: new Set(directoryEntries(worktrees)) });
     const owned = this.#spawn(
       project,
       [
@@ -514,6 +535,8 @@ export class RunController {
         "--json",
       ],
       baselineIds,
+      null,
+      watched,
     );
     const failure = await this.#earlyFailure(owned);
     if (failure) {
@@ -527,17 +550,41 @@ export class RunController {
 
   async stop(project: OperatorProject, runId: string): Promise<unknown> {
     const run = await this.locateRunFn(project, runId, { view: "summary" });
-    if (!["running", "waiting", "stop-requested"].includes(run.status ?? "")) {
+    if (!["running", "waiting", "stop-requested", "phase-active"].includes(run.status ?? "")) {
       throw httpError(409, `cannot request stop for run status: ${run.status}`);
     }
     try {
-      ensureRuntimeStateReadable(run.workspaceRoot, { expectedRunId: run.id });
+      // The guard of a live write phase tolerates a stop request, and nothing else, from outside.
+      const guard = inspectRuntimeStateGuard(run.workspaceRoot, { expectedRunId: run.id });
+      const writing = guard.found && guard.ownerActive;
+      if (!writing) ensureRuntimeStateReadable(run.workspaceRoot, { expectedRunId: run.id });
       const previous = readOperatorControl(run.id, run.workspaceRoot);
-      const control = requestStop(run.id, run.workspaceRoot);
+      let control = requestStop(run.id, run.workspaceRoot);
       if (!["stop-requested", "stopped"].includes(String(previous.status ?? ""))) {
+        const phase = writing ? (guard.phase ?? "build") : tracePhase(run);
         appendTraceEvent(
           run.id,
-          { event: "run_stop_requested", phase: run.current_phase ?? "arm", status: "ok" },
+          { event: "run_stop_requested", phase, status: "ok" },
+          run.workspaceRoot,
+        );
+      }
+      if (writing) return control;
+      // A child that is still starting has no lock yet but will read the request.
+      const ownChild =
+        this.#ownedActive() &&
+        this.owned?.projectId === project.id &&
+        (this.owned.runId === run.id || this.owned.runId === null);
+      if (
+        control.status === "stop-requested" &&
+        !ownChild &&
+        !lockOwnerAlive(engineLockPath(run))
+      ) {
+        // No process is left to act on the request, so the run is stopped already. The request
+        // stays recorded for a process that is only just starting.
+        control = setRunStatus(run.id, "stopped", run.workspaceRoot);
+        appendTraceEvent(
+          run.id,
+          { event: "run_stopped", phase: tracePhase(run), status: "ok" },
           run.workspaceRoot,
         );
       }
@@ -581,7 +628,7 @@ export class RunController {
         "--json",
       ],
       new Set(),
-      run.id,
+      run,
     );
     const failure = await this.#earlyFailure(owned);
     if (failure) {
@@ -689,6 +736,9 @@ export class RunController {
     if (this.owned?.runId === runId && this.#ownedActive()) {
       throw httpError(409, "cannot clean up an active server-owned run");
     }
+    if (run.runtime_active) {
+      throw httpError(409, "cannot clean up a run whose process is still active");
+    }
     ensureRuntimeStateReadable(run.workspaceRoot, { expectedRunId: run.id });
     this.#assertNotCleaning(project, runId); // re-check after the last await, same sync block
     const key = this.#cleanupKey(project, runId);
@@ -744,16 +794,42 @@ export class RunController {
   }
 }
 
+function engineLockPath(run: InternalRun): string {
+  return resolve(run.workspaceRoot, ".pipeline", "runs", run.id, "autonomous.lock");
+}
+
 /** The pid recorded in a run's engine lock, or null when it is absent or unreadable. */
 function lockPid(run: InternalRun): number | null {
   try {
-    const lock = JSON.parse(
-      readFileSync(
-        resolve(run.workspaceRoot, ".pipeline", "runs", run.id, "autonomous.lock"),
-        "utf8",
-      ),
-    ) as JsonRecord;
+    const lock = JSON.parse(readFileSync(engineLockPath(run), "utf8")) as JsonRecord;
     return typeof lock.pid === "number" ? lock.pid : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The phase recorded on trace events the console appends; graph runs may not have one yet. */
+function tracePhase(run: InternalRun): string {
+  return run.current_phase || (run.graphNative ? "workflow" : "arm");
+}
+
+function directoryEntries(directory: string): string[] {
+  try {
+    return readdirSync(directory);
+  } catch {
+    return [];
+  }
+}
+
+/** Where `agent run` creates run worktrees; null when the root is not a readable repository. */
+function runWorktreeDirectory(projectRoot: string): string | null {
+  try {
+    const commonDir = execFileSync(
+      "git",
+      ["-C", projectRoot, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+      { encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "ignore"] },
+    ).trim();
+    return resolve(commonDir, "rae-worktrees");
   } catch {
     return null;
   }

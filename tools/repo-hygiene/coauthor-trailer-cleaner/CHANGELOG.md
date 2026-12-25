@@ -5,6 +5,18 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 
 ## Unreleased
 
+- A line that only starts with a targeted trailer is left unchanged and
+  reported.
+- `--apply` is refused when no GitHub remote of the checkout matches the URL.
+- Errors after a ref was created name the recovery and transaction refs; refs
+  left by earlier runs are listed.
+- A failed push prints its cause, and the remote is asked before the local
+  branch is rolled back.
+- A local rewrite prints the leased push and restore commands.
+- Warn about Git notes on rewritten commits; refuse reftable repositories.
+- Keep CRLF line breaks and still valid `mergetag` headers.
+- Read commits through `cat-file --batch`.
+- The CLI runs when started through a symlink.
 - Removing a trailer no longer merges the following paragraph or strips
   indentation; a trailer is matched on one line only.
 - An `--apply` with nothing to change creates no refs and pushes nothing.

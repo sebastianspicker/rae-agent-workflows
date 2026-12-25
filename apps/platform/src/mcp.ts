@@ -38,6 +38,7 @@ export async function handleStreamableMcp({
   principal,
   errorStatus,
   logger = () => {},
+  traceparent = null,
 }: {
   request: IncomingMessage;
   response: ServerResponse;
@@ -47,6 +48,7 @@ export async function handleStreamableMcp({
   /** The HTTP status a failure maps to; below 500 the failure is a client error shown verbatim. */
   errorStatus: (error: unknown) => number;
   logger?: (level: string, message: string, fields?: Record<string, unknown>) => unknown;
+  traceparent?: string | null;
 }) {
   const server = new McpServer({
     name: "rae-experimental-platform",
@@ -117,6 +119,7 @@ export async function handleStreamableMcp({
                 ...envelope,
                 projectId: project_id,
                 idempotencyKey: idempotency_key,
+                traceparent,
               }),
             ),
           },

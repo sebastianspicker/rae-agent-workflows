@@ -2,10 +2,17 @@
 
 import { dismissError, showError, showToast } from "./api.js";
 import { closeConfirmation, openConfirmation, postAction, submitConfirmation } from "./actions.js";
-import { loadExecutionProfiles, loadMoreRuns, loadRuns, selectRun } from "./data.js";
-import { humanize } from "./format.js";
-import { renderRuns, setEvidenceExpanded, toggleTaskHeadline } from "./render.js";
-import { loadWorkflows } from "./workflows.js";
+import {
+  loadExecutionProfiles,
+  loadMoreRuns,
+  loadProjects,
+  loadRuns,
+  selectRun,
+  showRunsUnavailable,
+  startCataloguePolling,
+} from "./data.js";
+import { announceMatches, renderRuns, setEvidenceExpanded, toggleTaskHeadline } from "./render.js";
+import { discardWorkflowEdits, loadWorkflows } from "./workflows.js";
 import { elements, state } from "./state.js";
 
 import {
@@ -21,32 +28,41 @@ import { bindCheckpointActions } from "./checkpoint-actions.js";
 function bindProjects(): void {
   elements["runs-load-more"].addEventListener("click", () => void loadMoreRuns().catch(showError));
   elements["project-select"].addEventListener("change", async () => {
+    if (!discardWorkflowEdits()) {
+      elements["project-select"].value = state.projectId ?? "";
+      return;
+    }
     state.projectId = elements["project-select"].value;
     state.runId = null;
     // Workflow ids are per project; the registry reload selects the new project's first entry.
     state.workflowId = null;
     state.workflow = null;
-    state.runQuery = "";
-    elements["run-search-input"].value = "";
-    await loadRuns(false).catch(showError);
+    clearSearch();
+    // Nothing of the previous project may stay on screen, whether or not the new one loads.
+    state.runs = [];
+    state.runsCursor = null;
+    state.runsHasMore = false;
+    state.runsError = null;
+    await selectRun(null);
+    await loadRuns(false).catch(showRunsUnavailable);
     await loadExecutionProfiles().catch(showError);
     await loadWorkflows().catch(showError);
   });
 }
 
 const FILTERS = ["all", "active", "decision", "proof", "blocked"];
-const FILTER_LABELS: Readonly<Record<string, string>> = {
-  decision: "Needs decision",
-  proof: "Completed",
-};
 
 function setRunFilter(filter: string): void {
   state.runFilter = FILTERS.includes(filter) ? filter : "all";
-  const label = FILTER_LABELS[state.runFilter] ?? humanize(state.runFilter);
-  elements["filter-label"].textContent = label;
-  elements["cycle-filter"].dataset.active = String(state.runFilter !== "all");
-  elements["cycle-filter"].setAttribute("aria-label", `Filter runs: ${label.toLowerCase()}`);
+  elements["filter-select"].value = state.runFilter;
   renderRuns();
+  announceMatches();
+}
+
+/** A query must never keep filtering once its field is out of sight. */
+function clearSearch(): void {
+  state.runQuery = "";
+  elements["run-search-input"].value = "";
 }
 
 function isApplePlatform(): boolean {
@@ -76,6 +92,9 @@ function bindRunSearch(): void {
     if (expanded) {
       showRunCatalogue();
       elements["run-search-input"].focus();
+    } else {
+      clearSearch();
+      renderRuns();
     }
   });
 
@@ -88,13 +107,15 @@ function bindRunSearch(): void {
   elements["run-search-input"].addEventListener("input", () => {
     state.runQuery = elements["run-search-input"].value;
     renderRuns();
+    announceMatches();
   });
 
-  elements["cycle-filter"].addEventListener("click", () => {
-    setRunFilter(FILTERS[(FILTERS.indexOf(state.runFilter) + 1) % FILTERS.length] ?? "all");
+  elements["filter-select"].addEventListener("change", () => {
+    setRunFilter(elements["filter-select"].value);
   });
 
   elements["decisions-pending"].addEventListener("click", () => {
+    clearSearch();
     setRunFilter("decision");
     showRunCatalogue();
   });
@@ -121,7 +142,10 @@ function bindRunSelection(): void {
       event.target instanceof Element ? event.target.closest<HTMLElement>(".run-row") : null;
     if (!row?.dataset.runId) return;
     showSelectedRun();
-    selectRun(row.dataset.runId).then(focusSelectedTask).catch(showError);
+    // The heading is there at once; focusing it after loading would interrupt typing.
+    const loading = selectRun(row.dataset.runId);
+    focusSelectedTask();
+    loading.catch(showError);
   });
 }
 
@@ -134,10 +158,17 @@ function bindRunActions(): void {
 
   elements["stop-button"].addEventListener("click", async () => {
     try {
-      await postAction("stop");
-      showToast("Stop requested at the next safe boundary.", "notice");
+      const { control } = await postAction("stop");
+      showToast(
+        control?.status === "stopped"
+          ? "The run had no active process. It is stopped."
+          : "Stop requested at the next safe boundary.",
+        "notice",
+      );
     } catch (error) {
       showError(error);
+      // Disabling the button while sending dropped focus to the page.
+      elements["stop-button"].focus();
     }
   });
 
@@ -147,6 +178,7 @@ function bindRunActions(): void {
       showToast("Resume accepted.", "notice");
     } catch (error) {
       showError(error);
+      elements["resume-button"].focus();
     }
   });
 
@@ -170,6 +202,18 @@ function bindConfirmations(): void {
   });
 }
 
+function bindRetries(): void {
+  elements["runs-retry"].addEventListener("click", () => {
+    state.runsError = null;
+    // Without projects the first load never finished, so polling has not started either.
+    const retry = state.projects.length ? loadRuns() : loadProjects().then(startCataloguePolling);
+    retry.catch(showRunsUnavailable);
+  });
+  elements["detail-retry"].addEventListener("click", () => {
+    selectRun(state.runId).catch(showError);
+  });
+}
+
 function bindNotices(): void {
   elements["error-toast-close"].addEventListener("click", dismissError);
   elements["task-toggle"].addEventListener("click", toggleTaskHeadline);
@@ -178,10 +222,6 @@ function bindNotices(): void {
 function bindEvidenceControls(): void {
   elements["expand-all"].addEventListener("click", () => setEvidenceExpanded(true));
   elements["collapse-all"].addEventListener("click", () => setEvidenceExpanded(false));
-  elements["review-jump"].addEventListener("click", () => {
-    elements["decision-panel"].scrollIntoView({ behavior: "instant", block: "start" });
-    elements["checkpoint-rationale"].focus({ preventScroll: true });
-  });
 }
 
 export function bindHandlers(): void {
@@ -195,4 +235,5 @@ export function bindHandlers(): void {
   bindConfirmations();
   bindEvidenceControls();
   bindNotices();
+  bindRetries();
 }

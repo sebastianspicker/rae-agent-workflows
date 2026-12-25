@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /** Exposes local graph projection, query, explanation, and memory lifecycle commands. */
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertSupportedNodeRuntime } from "../primitives/node-runtime.js";
@@ -321,7 +321,7 @@ async function graphCommand(
     case "workflow":
       return await workflowCommand(action ?? "list", options);
     default:
-      throw new Error(`unknown graph command: ${command}`);
+      throw new Error(`unknown graph command: ${command}. Run: npm run rae -- graph --help`);
   }
 }
 
@@ -423,7 +423,10 @@ async function main(): Promise<void> {
   emit(await graphCommand(command, options, action), options);
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (
+  process.argv[1] &&
+  realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+) {
   try {
     await main();
   } catch (error) {

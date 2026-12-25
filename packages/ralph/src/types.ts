@@ -173,4 +173,8 @@ export interface TransactionJournal {
   active: string | null;
   active_started: boolean;
   evidence: TransactionOperation[];
+  /** Process group of a provider that may still be running; absent in older journals. */
+  provider?: { pgid: number; started?: number };
+  /** New ignored paths in the mirror that are never promoted; absent when there are none. */
+  dropped?: string[];
 }

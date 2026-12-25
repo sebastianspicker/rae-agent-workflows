@@ -31,12 +31,18 @@ export function boolEnv(name: string, fallback: boolean): boolean {
   throw new RalphError(`${name} must be true or false`);
 }
 
-export function uintEnv(name: string, fallback: number, minimum = 0): number {
+export function uintEnv(
+  name: string,
+  fallback: number,
+  minimum = 0,
+  maximum = Number.MAX_SAFE_INTEGER,
+): number {
   const value = process.env[name];
   if (value === undefined || value === "") return fallback;
   if (!/^\d+$/.test(value) || Number(value) < minimum || !Number.isSafeInteger(Number(value))) {
     throw new RalphError(`${name} must be an integer >= ${minimum}`);
   }
+  if (Number(value) > maximum) throw new RalphError(`${name} must be at most ${maximum}`);
   return Number(value);
 }
 

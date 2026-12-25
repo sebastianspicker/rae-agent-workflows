@@ -483,7 +483,7 @@ function emitMissingTraceabilityInputs({
     phase,
     gateId: `${phase}-traceability-gate`,
     status: enforce ? "fail" : "warn",
-    artifactRef: `${toWorkspaceRelative(paths.brief)}|${toWorkspaceRelative(paths.plan)}`,
+    artifactRef: `${toWorkspaceRelative(paths.brief, root)}|${toWorkspaceRelative(paths.plan, root)}`,
     criteria: [
       {
         name: "traceability-inputs-present",
@@ -535,6 +535,7 @@ function traceabilityOutcome(
     planRef: toWorkspaceRelative(paths.plan, root),
     designRef: paths.design ? toWorkspaceRelative(paths.design, root) : null,
     driftRef: paths.drift ? toWorkspaceRelative(paths.drift, root) : null,
+    root,
   });
 }
 

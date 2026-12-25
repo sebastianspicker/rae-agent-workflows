@@ -29,7 +29,10 @@ export function resolveRoot(root: string, label: string): string {
     // eslint-disable-next-line security/detect-non-literal-fs-filename
     return realpathSync(path.resolve(root));
   } catch (err: unknown) {
-    if ((err as { code?: string }).code === "ENOENT") throw badInput(`${label} does not exist`);
+    if ((err as { code?: string }).code === "ENOENT") {
+      const variable = label === "schema root" ? "RAE_TOOL_ROOT" : "WORKSPACE_ROOT";
+      throw badInput(`${label} does not exist: ${root}; set ${variable}`);
+    }
     throw err;
   }
 }

@@ -115,6 +115,8 @@ function recordPhaseTiming(event: TraceEvent, state: SummaryState, issues: strin
 
   const timestamp = Date.parse(event.ts);
   const start = state.phaseStarts.get(event.phase);
+  // One end closes one start; a second end must not count the same time again.
+  state.phaseStarts.delete(event.phase);
   if (start === undefined || Number.isNaN(timestamp) || timestamp < start) {
     issues.push(`phase_end without matching phase_start: ${event.phase}`);
     return;
@@ -144,9 +146,7 @@ function recordEvent(event: TraceEvent, state: SummaryState, issues: string[]): 
 
 function recordUnmatchedPhaseStarts(state: SummaryState, issues: string[]): void {
   for (const phase of state.phaseStarts.keys()) {
-    if (!(phase in state.phaseDurations)) {
-      issues.push(`phase_start without matching phase_end: ${phase}`);
-    }
+    issues.push(`phase_start without matching phase_end: ${phase}`);
   }
 }
 
@@ -221,6 +221,7 @@ export async function collectTrace(
   const events = loadTraceEvents(input, workspaceRoot, logs);
   const validate = (await createAjvInstance()).compile(schema);
   const issues: string[] = [];
+  if (events.length === 0) issues.push("trace has no events");
   events.forEach((event, index) => {
     validateTraceEvent(event, index, input.run_id, validate, issues);
   });

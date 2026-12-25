@@ -78,6 +78,11 @@ function linkResolves(file: string, target: string, exists: Exists): boolean {
   return candidates.some((candidate) => exists(candidate));
 }
 
+function leavesDocs(file: string, target: string): boolean {
+  const path = resolve(repositoryRoot, dirname(file), target.split("#")[0]);
+  return !path.startsWith(resolve(repositoryRoot, "docs"));
+}
+
 function isRelativeLink(target: string): boolean {
   return !target.startsWith("#") && !target.startsWith("/") && !/^[A-Za-z][\w+.-]*:/.test(target);
 }
@@ -143,9 +148,17 @@ export function checkDocsFile(
       for (const match of visible.matchAll(pattern)) targets.push(match[1]);
     const reference = /^\s{0,3}\[(?!\^)[^\]]+\]:\s*<?([^\s>]+)>?(?:\s+.*)?$/.exec(visible);
     if (reference) targets.push(reference[1]);
-    for (const target of targets)
-      if (isRelativeLink(target) && !linkResolves(file, target, exists))
+    for (const target of targets) {
+      if (!isRelativeLink(target)) continue;
+      if (!linkResolves(file, target, exists))
         violations.push({ file, line: index + 1, message: `broken relative link ${target}` });
+      else if (leavesDocs(file, target))
+        violations.push({
+          file,
+          line: index + 1,
+          message: `link ${target} leaves docs/ and breaks on the published site; use its GitHub URL`,
+        });
+    }
   }
   return violations;
 }

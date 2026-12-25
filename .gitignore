@@ -221,6 +221,10 @@ id_ed25519.*
 /.rae-profile-install.json
 /.rae-profile-backups/
 /.rae-profile-recovery-*
+/.rae-profile-journal.json
+/.rae-profile-journal.d/
+/.rae-profile-recovery.lock
+.profile-*.quarantine
 /docs/agent-operator-policy.md
 
 # Local audit history

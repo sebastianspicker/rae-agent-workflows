@@ -84,8 +84,9 @@ function cartesianTransform(
   const pointers = config.pointers ?? [];
   const limit = config.limit ?? 0;
   for (const values of pointers.map((pointer) => arrayAt(input, pointer))) {
+    if (product.length * values.length > limit)
+      throw new Error("Cartesian transform exceeds its bound");
     product = product.flatMap((prefix) => values.map((value) => [...prefix, value]));
-    if (product.length > limit) throw new Error("Cartesian transform exceeds its bound");
   }
   return product.slice(0, limit);
 }

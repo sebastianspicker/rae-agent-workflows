@@ -65,6 +65,7 @@ export const DEFAULT_IGNORED_WALK_LIMITS: IgnoredWalkLimits = {
 };
 
 export function requireDirectory(pathValue: string, label: string): string {
+  if (!existsSync(resolve(pathValue))) throw new Error(`${label} does not exist: ${pathValue}`);
   const resolvedPath = realpathSync(resolve(pathValue));
   if (!statSync(resolvedPath).isDirectory()) {
     throw new Error(`${label} is not a directory: ${pathValue}`);
@@ -120,7 +121,8 @@ export function sha256(value: string | NodeJS.ArrayBufferView): string {
 
 export function assertGitRepository(root: string): void {
   const topLevel = gitOutput(root, ["rev-parse", "--show-toplevel"]).trim();
-  if (realpathSync(topLevel) !== realpathSync(root)) {
+  // The native form also settles letter case on case-insensitive file systems.
+  if (realpathSync.native(topLevel) !== realpathSync.native(root)) {
     throw new Error(`project root must be the Git top-level directory: ${topLevel}`);
   }
 }

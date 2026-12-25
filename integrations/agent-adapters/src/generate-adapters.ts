@@ -1,8 +1,16 @@
 #!/usr/bin/env node
 /** Render runner guidance from the manifest, rejecting paths outside the repository. */
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
 
@@ -54,15 +62,45 @@ interface GenerationOptions {
   check: boolean;
   runners?: string[];
   manifest: string;
+  /** Overwrite untracked or ignored mirrors too, which Git holds no copy of. */
+  refreshPersonalMirrors?: boolean;
 }
-/** Whether a mirror belongs to the repository: tracked, or (without git) not ignored. */
-function mirrorIsShared(root: string, target: string): boolean {
+/**
+ * Whether a mirror belongs to the repository. Writing needs Git to confirm that it is tracked;
+ * a check may also compare a file that is merely not ignored, for example without a repository.
+ */
+function mirrorIsShared(root: string, target: string, check: boolean): boolean {
   const git = (args: string[]) => spawnSync("git", args, { cwd: root, stdio: "ignore" });
   const tracked = git(["ls-files", "--error-unmatch", "--", target]);
   if (!tracked.error && tracked.status === 0) return true;
-  if (!tracked.error && tracked.status === 1) return false;
+  // Any other answer (broken index, no repository, dubious ownership) must not allow a write.
+  if (!check || (!tracked.error && tracked.status === 1)) return false;
   const ignored = git(["check-ignore", "--quiet", "--", target]);
   return Boolean(ignored.error) || ignored.status !== 0;
+}
+/** Files left below `content/<runner>/skills` after a stage or runner left the manifest. */
+function undeclaredSkillFiles(
+  root: string,
+  templates: string,
+  declared: ReadonlySet<string>,
+  runners: ReadonlySet<string> | undefined,
+): string[] {
+  const content = resolveRepoPath(root, "integrations/agent-adapters/content");
+  if (!existsSync(content)) return [];
+  const found: string[] = [];
+  for (const runner of readdirSync(content, { withFileTypes: true })) {
+    const directory = join(content, runner.name);
+    if (!runner.isDirectory() || directory === templates) continue;
+    if (runners && !runners.has(runner.name)) continue;
+    const skills = join(directory, "skills");
+    if (!existsSync(skills)) continue;
+    for (const entry of readdirSync(skills, { recursive: true, withFileTypes: true })) {
+      const path = join(entry.parentPath, entry.name);
+      if (entry.isDirectory() || entry.name.startsWith(".") || declared.has(path)) continue;
+      found.push(`${relative(realpathSync(root), path)} (not declared by the manifest)`);
+    }
+  }
+  return found.sort();
 }
 export function generate(
   root: string,
@@ -100,14 +138,27 @@ export function generate(
       (entry) => (typeof entry === "string" && entry ? [entry.replace(/\/+$/, "")] : []),
     ),
   ];
+  /** A symlinked or personal mirror is left alone; this runs before the allowlist check. */
+  function skipsMirror(target: string): boolean {
+    const entry = resolve(root, target);
+    if (!existsSync(entry)) return true;
+    const outcome = options.check ? "not checked" : "not written";
+    if (lstatSync(entry).isSymbolicLink()) {
+      console.log(`SKIP: ${target} is a symlink; ${outcome}`);
+      return true;
+    }
+    if (options.refreshPersonalMirrors && !options.check) return false;
+    if (mirrorIsShared(root, target, options.check)) return false;
+    const hint = options.check ? "" : " (--refresh-personal-mirrors overwrites it)";
+    console.log(`SKIP: ${target} is untracked or ignored; ${outcome}${hint}`);
+    return true;
+  }
+  const declared = new Set<string>();
   function write(target: string, content: string, optional = false): void {
+    if (optional && skipsMirror(target)) return;
     const path = resolveRepoPath(root, target);
     assertWritableTarget(root, path, allowed);
-    if (optional && !existsSync(path)) return;
-    if (optional && options.check && !mirrorIsShared(root, target)) {
-      console.log(`SKIP: ${target} is untracked or ignored; not checked`);
-      return;
-    }
+    declared.add(path);
     const current = existsSync(path) ? readFileSync(path, "utf8") : null;
     if (current === content) return;
     if (options.check) {
@@ -166,6 +217,10 @@ export function generate(
         true,
       );
   }
+  if (options.check) {
+    const scanned = options.runners ? requested : undefined;
+    result.mismatches.push(...undeclaredSkillFiles(root, templates, declared, scanned));
+  }
   return result;
 }
 export function main(args: string[]): number {
@@ -174,6 +229,7 @@ export function main(args: string[]): number {
     options: {
       check: { type: "boolean", default: false },
       runner: { type: "string", multiple: true },
+      "refresh-personal-mirrors": { type: "boolean", default: false },
       manifest: {
         type: "string",
         default: "integrations/agent-adapters/content/spec/adapter-manifest.json",
@@ -182,7 +238,9 @@ export function main(args: string[]): number {
     },
   });
   if (values.help) {
-    console.log("Generate adapters: [--check] [--runner ID] [--manifest repository/path.json]");
+    console.log(
+      "Generate adapters: [--check] [--runner ID] [--manifest repository/path.json] [--refresh-personal-mirrors]",
+    );
     return 0;
   }
   const root = resolve(import.meta.dirname, "../../..");
@@ -190,6 +248,7 @@ export function main(args: string[]): number {
     check: values.check,
     runners: values.runner,
     manifest: values.manifest,
+    refreshPersonalMirrors: values["refresh-personal-mirrors"],
   });
   if (result.mismatches.length) {
     console.error(`FAIL: adapter sync check failed:\n${result.mismatches.join("\n")}`);
@@ -202,7 +261,9 @@ export function main(args: string[]): number {
   );
   return 0;
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// A symlinked entry point must still run, and import.meta.url names the real file.
+const entry = process.argv[1];
+if (entry && existsSync(entry) && import.meta.url === pathToFileURL(realpathSync(entry)).href) {
   try {
     process.exitCode = main(process.argv.slice(2));
   } catch (error) {

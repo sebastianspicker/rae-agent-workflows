@@ -26,12 +26,18 @@ export const MAX_AGENT_OUTPUT_BYTES = MAX_STDOUT_BYTES;
 export { MAX_STDERR_BYTES, MAX_STDOUT_BYTES } from "./bounded-process.js";
 export const DEFAULT_TIMEOUT_MS = 30 * 60 * 1000;
 
-const PROCESS_GROUP_TERMINATION_GRACE_MS = 100;
 const ASSIGNMENT_SECRET_PATTERN =
-  /((?:token|secret|password|api[_-]?key|access[_-]?key)(?:\\*["'])?\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;}]+)/gi;
+  /((?:token|secret|password|passwd|passphrase|api[_-]?key|access[_-]?key)(?:\\*["'])?\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;}]+)/gi;
 const FLAG_SECRET_PATTERN =
   /(--?(?:api[_-]?key|access[_-]?key|auth[_-]?token|token|secret|password)(?:=|\s+))[^\s,;]+/gi;
 const BEARER_SECRET_PATTERN = /(\bBearer\s+)[A-Za-z0-9._~+/-]{8,}=*/gi;
+const AUTHORIZATION_SECRET_PATTERN =
+  /(\bauthorization(?:\\*["'])?\s*[:=]\s*(?:\\*["'])?(?:Basic|Bearer|Digest|Negotiate|Token)\s+)[^\s"'\\,;}]+/gi;
+const PRIVATE_KEY_PATTERN =
+  /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|$)/g;
+/** Tokens recognizable by their issuer's prefix: AWS, Slack, Google, npm, GitLab, Stripe, others. */
+const PREFIXED_SECRET_PATTERN =
+  /\b(?:github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[abeoprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{30,}|npm_[A-Za-z0-9]{30,}|glpat-[A-Za-z0-9_-]{16,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{10,}|hf_[A-Za-z0-9]{20,})/g;
 const OPENAI_SECRET_PATTERN = /\b(?:sk|rk|pk)-[A-Za-z0-9_-]{10,}\b/g;
 const GITHUB_SECRET_PATTERN = /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g;
 const JWT_SECRET_PATTERN = /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g;
@@ -112,10 +118,14 @@ export function executableFromPath(
 }
 
 export function redact(text: unknown): string {
+  // Schemes first: the assignment rule stops at the space and would consume only the word "Bearer".
   return String(text ?? "")
+    .replace(PRIVATE_KEY_PATTERN, "[REDACTED]")
+    .replace(AUTHORIZATION_SECRET_PATTERN, "$1[REDACTED]")
+    .replace(BEARER_SECRET_PATTERN, "$1[REDACTED]")
     .replace(ASSIGNMENT_SECRET_PATTERN, "$1[REDACTED]")
     .replace(FLAG_SECRET_PATTERN, "$1[REDACTED]")
-    .replace(BEARER_SECRET_PATTERN, "$1[REDACTED]")
+    .replace(PREFIXED_SECRET_PATTERN, "[REDACTED]")
     .replace(OPENAI_SECRET_PATTERN, "[REDACTED]")
     .replace(GITHUB_SECRET_PATTERN, "[REDACTED]")
     .replace(JWT_SECRET_PATTERN, "[REDACTED]")
@@ -136,7 +146,17 @@ export interface ProviderProcessError extends Error {
 
 export function failureExcerpt(proc: ProcessOutput): string {
   const combined = [proc.stderr, proc.stdout].filter(Boolean).join("\n").trim();
-  return combined ? redact(combined.slice(-4000)) : "no process output";
+  return combined ? redact(combined).slice(-4000) : "no process output";
+}
+
+/**
+ * Redacts a tail that was cut from longer output. The cut can separate a secret from the name that
+ * marks it, so the first, incomplete line is dropped, or the first token of a single long line.
+ */
+function redactedTail(tail: string, totalBytes: number): string {
+  if (Buffer.byteLength(tail) >= totalBytes) return redact(tail);
+  const lineEnd = tail.indexOf("\n");
+  return redact(lineEnd === -1 ? tail.replace(/^[^\s"',;}]+/, "") : tail.slice(lineEnd + 1));
 }
 
 /** Converts bounded process termination into redacted, machine-readable failure evidence. */
@@ -169,18 +189,16 @@ export function boundedProcessFailure(
   const certainty = proc.termination.containmentUncertain
     ? "containment_uncertain"
     : "process_group_absence_observed";
+  const stdoutTail = redactedTail(proc.stdoutTail, proc.stdoutBytes);
+  const stderrTail = redactedTail(proc.stderrTail, proc.stderrBytes);
   const error = new Error(
-    `${provider} ${description}; process-group termination awaited; ${certainty}: ${failureExcerpt({ stdout: proc.stdoutTail, stderr: proc.stderrTail })}`,
+    `${provider} ${description}; process-group termination awaited; ${certainty}: ${failureExcerpt({ stdout: stdoutTail, stderr: stderrTail })}`,
   ) as ProviderProcessError;
   error.code = code;
   error.termination = proc.termination;
-  error.stdoutTail = boundedDiagnosticTail(redact(proc.stdoutTail));
-  error.stderrTail = boundedDiagnosticTail(redact(proc.stderrTail));
+  error.stdoutTail = boundedDiagnosticTail(stdoutTail);
+  error.stderrTail = boundedDiagnosticTail(stderrTail);
   return error;
-}
-
-function waitBounded(milliseconds: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
 }
 
 function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
@@ -203,18 +221,6 @@ export function signalProcessGroup(pid: number | undefined, signal: NodeJS.Signa
     if (isErrnoException(error) && error.code === "ESRCH") return false;
     throw error;
   }
-}
-
-export function timeoutError(provider: string, timeoutMs: number, proc: { pid?: number }): Error {
-  const processGroupTerminated = signalProcessGroup(proc.pid, "SIGTERM");
-  if (processGroupTerminated) {
-    waitBounded(PROCESS_GROUP_TERMINATION_GRACE_MS);
-    signalProcessGroup(proc.pid, "SIGKILL");
-  }
-  const scope = processGroupTerminated ? "process group" : "direct process";
-  return new Error(
-    `${provider} timed out after ${Math.ceil(timeoutMs / 1000)} seconds; ${scope} termination was attempted; containment_uncertain (a detached session cannot be proven terminated)`,
-  );
 }
 
 export function parseArtifact(raw: unknown, provider: string): Record<string, unknown> {

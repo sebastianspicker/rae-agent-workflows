@@ -14,11 +14,13 @@ import {
   sourceDigest,
 } from "./core.js";
 import type { GraphBuilder, GraphSource } from "./core.js";
+import { normalizeEvidenceCommand } from "../primitives/command-evidence.js";
 
 type ProjectionSource = Omit<GraphSource, "family" | "trust"> &
   Partial<Pick<GraphSource, "family" | "trust">>;
 interface ArtifactRecord extends Record<string, unknown> {
   id?: unknown;
+  trace_id?: unknown;
   constraint_id?: unknown;
   finding_id?: unknown;
   claim_id?: unknown;
@@ -101,6 +103,7 @@ function projectArtifactRequirement(
     requirement.id,
     {
       priority: requirement.priority,
+      trace_id: requirement.trace_id,
       text: requirement.statement ?? requirement.description ?? "",
     },
     "CONTAINS",
@@ -130,7 +133,7 @@ function projectArtifactConstraint(
     "evidence",
     "Constraint",
     artifactRecordKey(constraint, "constraint_id"),
-    { text: constraint.statement ?? constraint.constraint ?? "" },
+    { text: constraint.statement ?? constraint.constraint ?? constraint.description ?? "" },
     "CONTAINS",
   );
 }
@@ -146,15 +149,31 @@ function projectTaskCoverage(
   requirementIds: unknown[] | undefined,
   kind: string,
 ): void {
-  for (const reqId of requirementIds ?? [])
-    addEdge(graph, {
-      ...source,
-      family: "workflow",
-      trust: "model-proposed",
-      kind,
-      from,
-      to: `Requirement:${reqId}`,
-    });
+  const unknown: unknown[] = [];
+  for (const reqId of requirementIds ?? []) {
+    const requirement = requirementNode(graph, reqId);
+    if (!requirement) unknown.push(reqId);
+    else
+      addEdge(graph, {
+        ...source,
+        family: "workflow",
+        trust: "model-proposed",
+        kind,
+        from,
+        to: requirement.logical_id,
+      });
+  }
+  const node = graph.nodes.find((item) => item.logical_id === from);
+  if (node && unknown.length) node.attributes.unknown_requirement_ids = unknown;
+}
+
+/** Plans may cite a requirement by its id or by its trace id. */
+function requirementNode(graph: GraphBuilder, reference: unknown) {
+  const requirements = graph.nodes.filter((node) => node.kind === "Requirement");
+  return (
+    requirements.find((node) => node.logical_id === `Requirement:${reference}`) ??
+    requirements.find((node) => node.attributes.trace_id === reference)
+  );
 }
 
 function projectTaskTests(
@@ -163,9 +182,10 @@ function projectTaskTests(
   artifactId: string,
   task: ArtifactRecord,
   taskId: string,
+  testKeys: Set<string>,
 ): void {
   for (const test of task.test_cases ?? [])
-    projectTaskTest(graph, source, artifactId, task, taskId, test);
+    projectTaskTest(graph, source, artifactId, task, taskId, test, testKeys);
 }
 
 function projectTaskTest(
@@ -175,16 +195,20 @@ function projectTaskTest(
   task: ArtifactRecord,
   taskId: string,
   test: ArtifactRecord,
+  testKeys: Set<string>,
 ): void {
   const name = test.name ?? test.trace_id;
   if (!name) return;
+  let key = `${task.id}:${name}`;
+  for (let index = 2; testKeys.has(key); index += 1) key = `${task.id}:${name}#${index}`;
+  testKeys.add(key);
   const testId = addArtifactChild(
     graph,
     source,
     artifactId,
     "workflow",
     "TestCase",
-    `${task.id}:${name}`,
+    key,
     { name, command: test.command ?? "" },
     null,
   );
@@ -205,8 +229,10 @@ function projectArtifactTasks(
   artifactId: string,
   artifact: ArtifactRecord,
 ): void {
+  const testKeys = new Set<string>();
   for (const group of artifact.task_groups ?? []) {
-    for (const task of group.tasks ?? []) projectArtifactTask(graph, source, artifactId, task);
+    for (const task of group.tasks ?? [])
+      projectArtifactTask(graph, source, artifactId, task, testKeys);
   }
 }
 
@@ -215,6 +241,7 @@ function projectArtifactTask(
   source: ProjectionSource,
   artifactId: string,
   task: ArtifactRecord,
+  testKeys: Set<string>,
 ): void {
   if (!task?.id) return;
   const taskId = addArtifactChild(
@@ -228,7 +255,7 @@ function projectArtifactTask(
     "CONTAINS",
   );
   projectTaskCoverage(graph, source, taskId, task.covers_requirement_ids, "COVERS");
-  projectTaskTests(graph, source, artifactId, task, taskId);
+  projectTaskTests(graph, source, artifactId, task, taskId, testKeys);
 }
 
 function projectArtifactEvidence(
@@ -268,7 +295,12 @@ function projectArtifactFindings(
 function findingAttributes(finding: ArtifactRecord): Record<string, unknown> {
   return {
     severity: finding.severity ?? "unknown",
-    summary: finding.summary ?? finding.message ?? "",
+    // Quality violations carry no prose field, only the broken rule and its evidence.
+    summary:
+      finding.summary ??
+      finding.message ??
+      finding.description ??
+      [finding.rule, finding.evidence].filter(Boolean).join(": "),
   };
 }
 
@@ -414,7 +446,8 @@ export function projectPhaseGate(
     family: "evidence",
     trust: "authoritative",
     kind: "GateDecision",
-    id: String(gate.gate_id ?? `${runId}:${phase}`),
+    // Gate ids such as `arm-gate` repeat in every run.
+    id: `${runId}:${gate.gate_id ?? phase}`,
     attributes: { phase, status: gate.status },
   });
   addEdge(graph, {
@@ -763,8 +796,11 @@ function linkCommandTests(
   commandNode: string,
   command: string,
 ): void {
+  const executed = normalizeEvidenceCommand(command);
+  if (!executed) return;
   for (const test of graph.nodes.filter(
-    (node) => node.kind === "TestCase" && node.attributes.command === command,
+    (node) =>
+      node.kind === "TestCase" && normalizeEvidenceCommand(node.attributes.command) === executed,
   )) {
     addEdge(graph, {
       ...source,
@@ -816,6 +852,6 @@ export function projectCommandEvents(
       from: phaseNode,
       to: commandNode,
     });
-    linkCommandTests(graph, eventSource, commandNode, command);
+    if (item.exit_code === 0) linkCommandTests(graph, eventSource, commandNode, command);
   }
 }

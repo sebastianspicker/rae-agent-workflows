@@ -10,7 +10,7 @@ import {
 } from "../primitives/installation-paths.js";
 
 export { assertSupportedNodeRuntime, NODE_RUNTIME_RANGE } from "../primitives/node-runtime.js";
-export { appendTraceEvent, projectOperatorEvents } from "../run/trace.js";
+export { appendTraceEvent, lastBlockMessage, projectOperatorEvents } from "../run/trace.js";
 export { readOperatorEventsAfter, readOperatorEventPages } from "../run/operator-trace-reader.js";
 export {
   agentDoctor,

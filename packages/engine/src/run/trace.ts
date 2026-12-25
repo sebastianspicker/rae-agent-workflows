@@ -226,6 +226,13 @@ export function projectOperatorEvents(
   });
 }
 
+/** The error that the newest `run_blocked` event recorded; unredacted, so callers must scrub it. */
+export function lastBlockMessage(runId: string, root = getRepoRoot()): string | null {
+  if (!existsSync(getTracePath(runId, root))) return null;
+  const blocked = readTraceEvents(runId, root).findLast((event) => event.event === "run_blocked");
+  return typeof blocked?.message === "string" ? blocked.message : null;
+}
+
 /**
  * Return cached trace events for the given runId, reading from disk only on miss.
  */

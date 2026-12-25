@@ -119,6 +119,7 @@ addition to an overall threshold.
 `collect` failure handling is valid only for read or control work that feeds an
 explicit threshold join. Writers and unhandled failures remain fail-closed. A
 quorum fails as soon as its remaining inputs cannot satisfy the threshold.
+Otherwise it waits for every reviewer, so a late blocking finding still counts.
 
 ## 6. Retry and failure containment
 
@@ -187,20 +188,22 @@ attempt after local validation. `--preview` returns the candidate without
 saving it; omitting `--preview` stores a valid optimistic-lock draft. Neither
 mode activates or executes the result.
 
-Review and activate an exact revision:
+A new project starts with one stored revision of the default workflow. Once the
+draft above is saved, it is the next one; the output names its number. Review and
+activate that revision (3 in this example):
 
 ```bash
 npm run rae -- graph workflow validate \
   --project-root /path/to/target-repository \
-  --workflow graph-native-default --revision 2
+  --workflow graph-native-default --revision 3
 
 npm run rae -- graph workflow diff \
   --project-root /path/to/target-repository \
-  --workflow graph-native-default --from 1 --to 2
+  --workflow graph-native-default --from 2 --to 3
 
 npm run rae -- graph workflow activate \
   --project-root /path/to/target-repository \
-  --workflow graph-native-default --revision 2 \
+  --workflow graph-native-default --revision 3 \
   --digest <digest-returned-by-validation> \
   --actor "operator-name" \
   --rationale "Reviewed contracts, bounds, and writer path"

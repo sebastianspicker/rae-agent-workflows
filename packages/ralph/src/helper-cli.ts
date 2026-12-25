@@ -20,7 +20,7 @@ Commands:
   append-progress-entry --story <id> --mode <mode> --title <title> --report <path> [--out <path>] [--root <dir>]
   record-learning --story <id> --note <text> [--files <csv>] [--out <path>] [--root <dir>]
   sync-agents [--root <dir>]
-  archive [--source-root <dir>] [--archive-root <dir>] [--label <slug>] [--reason <text>] [--force]
+  archive [--source-root <dir>] [--repo-root <dir>] [--archive-root <dir>] [--label <slug>] [--reason <text>] [--force]
 `;
 
 function value(args: string[], flag: string): string | undefined {
@@ -104,10 +104,11 @@ function archiveCommand(args: string[]): number {
   const archive = value(args, "--archive-root") ?? join(source, "archive");
   const label = value(args, "--label") ?? "";
   const reason = value(args, "--reason") ?? "";
+  const repoRoot = value(args, "--repo-root");
   const force = flag(args, "--force");
   assertNoExtra(args);
   process.stdout.write(
-    `Archived run state to ${archiveState(source, archive, label, reason, force)}\n`,
+    `Archived run state to ${archiveState(source, archive, label, reason, force, { repoRoot })}\n`,
   );
   return 0;
 }

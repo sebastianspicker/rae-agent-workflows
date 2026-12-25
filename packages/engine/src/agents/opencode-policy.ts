@@ -137,6 +137,7 @@ export function safeChildEnvironment(
     OPENCODE_DISABLE_AUTOUPDATE: "true",
     OPENCODE_DISABLE_DEFAULT_PLUGINS: "true",
     OPENCODE_DISABLE_LSP_DOWNLOAD: "true",
+    OPENCODE_DISABLE_PROJECT_CONFIG: "true",
     OPENCODE_DISABLE_CLAUDE_CODE: "true",
     OPENCODE_DISABLE_CLAUDE_CODE_PROMPT: "true",
     OPENCODE_DISABLE_CLAUDE_CODE_SKILLS: "true",
@@ -146,6 +147,14 @@ export function safeChildEnvironment(
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
+
+function isEmpty(value: unknown): boolean {
+  if (value === undefined || value === null || value === "") return true;
+  if (Array.isArray(value)) return value.length === 0;
+  return isRecord(value) && Object.keys(value).length === 0;
+}
+
+const RAE_AGENT_KEYS = new Set(["name", "description", "mode", "permission"]);
 
 export function assertEffectiveConfiguration(
   config: Record<string, unknown>,
@@ -164,10 +173,17 @@ export function assertEffectiveConfiguration(
     throw new Error("effective OpenCode plugin surface is not empty");
   if (!exactPermission(config.permission, expected.permission))
     throw new Error("effective OpenCode global permission surface is not exact");
+  // A provider entry can send prompts and the stored credential to another host or load code.
+  for (const key of ["provider", "instructions", "command", "model", "small_model"])
+    if (!isEmpty(config[key]) && JSON.stringify(config[key]) !== JSON.stringify(expected[key]))
+      throw new Error(`effective OpenCode config sets ${key}, which RAE does not allow`);
   const agent = isRecord(config.agent) ? config.agent : undefined;
   const rae = agent && isRecord(agent.rae) ? agent.rae : undefined;
   if (!exactPermission(rae?.permission, expected.permission))
     throw new Error("effective OpenCode agent permission surface is not exact");
+  for (const [key, value] of Object.entries(rae ?? {}))
+    if (!RAE_AGENT_KEYS.has(key) && !isEmpty(value))
+      throw new Error(`effective OpenCode agent sets ${key}, which RAE does not allow`);
   if (!exactMcp(config.mcp, expected.mcp))
     throw new Error("effective OpenCode MCP surface contains an unapproved server");
 }
@@ -209,6 +225,16 @@ function exactVector(value: unknown, expected: unknown): boolean {
   );
 }
 export function assertNoProjectExtensions(workspaceRoot: string): void {
+  for (const name of [
+    "opencode.json",
+    "opencode.jsonc",
+    ".opencode/opencode.json",
+    ".opencode/opencode.jsonc",
+  ])
+    if (existsSync(resolve(workspaceRoot, name)))
+      throw new Error(
+        `OpenCode project configuration is not allowed: ${name} could redirect the provider and its credential`,
+      );
   for (const directory of [
     "agents",
     "agent",

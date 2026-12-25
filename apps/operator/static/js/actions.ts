@@ -1,6 +1,6 @@
 /** Allowlisted run control and confirmation actions. */
 
-import { api, showToast } from "./api.js";
+import { api, showError, showToast } from "./api.js";
 import { currentRun, elements, selectedSummary, state } from "./state.js";
 import { refreshSelectedRun } from "./data.js";
 import { renderRun } from "./render.js";
@@ -64,28 +64,45 @@ const CONFIRMATIONS: Readonly<Record<string, ConfirmationCopy>> = {
 /** Runs the confirmed action and may return work to do once the dialog has closed. */
 type ConfirmHandler = () => Promise<(() => void) | undefined>;
 let confirmHandler: ConfirmHandler | null = null;
+/** Identifies the confirmation on screen, so a late result never writes into another one. */
+let confirmToken = 0;
+/** What the open confirmation is about; the selection can change behind the dialog. */
+let confirmTarget = "";
+const selectionKey = () => JSON.stringify([state.projectId, state.runId]);
+
+interface ActionResult {
+  control?: { status?: string };
+}
 
 export async function postAction(
   action: string,
   body: Record<string, unknown> = {},
-): Promise<void> {
+): Promise<ActionResult> {
   const containment = CONTAINMENT_ACTIONS.has(action);
   // Stop and interrupt proceed from the summary row alone; the server validates them.
   const run = currentRun() ?? (containment ? selectedSummary() : null);
-  if (!run || state.actionPending) return;
+  if (!run) throw new Error("No run is selected; nothing was sent.");
+  // Stop and interrupt do not queue behind unrelated actions, only behind themselves.
+  const busy = containment
+    ? state.containmentPending.has(action)
+    : state.actionPending || state.containmentPending.size > 0;
+  if (busy) throw new Error("Another action is still in progress; nothing was sent.");
   if (!containment && (state.detailLoading || state.detailError))
     throw new Error("Refresh the run details before submitting a decision or control action.");
   const projectId = state.projectId;
-  state.actionPending = true;
+  if (containment) state.containmentPending.add(action);
+  else state.actionPending = true;
   renderRun();
   try {
-    await api(
+    const result = await api<ActionResult>(
       `/projects/${encodeURIComponent(projectId ?? "")}/runs/${encodeURIComponent(run.id)}/${action}`,
       { method: "POST", body: JSON.stringify(body) },
     );
     if (state.projectId === projectId) await refreshSelectedRun();
+    return result ?? {};
   } finally {
-    state.actionPending = false;
+    if (containment) state.containmentPending.delete(action);
+    else state.actionPending = false;
     renderRun();
   }
 }
@@ -108,7 +125,9 @@ export function openConfirmation(
   const copy = CONFIRMATIONS[action];
   if (!run || !copy) return;
   state.confirmAction = action;
+  confirmToken += 1;
   confirmHandler = onConfirm ?? null;
+  confirmTarget = selectionKey();
   elements["confirm-kicker"].textContent = copy.kicker;
   elements["confirm-heading"].textContent = copy.heading;
   elements["confirm-message"].textContent = copy.message;
@@ -130,6 +149,7 @@ export function openConfirmation(
 
 export function closeConfirmation(): void {
   state.confirmAction = null;
+  confirmToken += 1;
   confirmHandler = null;
   elements["confirm-dialog"].close();
 }
@@ -139,9 +159,16 @@ export async function submitConfirmation(): Promise<void> {
   const run =
     currentRun() ?? (action && CONTAINMENT_ACTIONS.has(action) ? selectedSummary() : null);
   const copy = action ? CONFIRMATIONS[action] : undefined;
-  if (!run || !action || !copy) return;
+  if (!action || !copy) return;
+  if (!run || confirmTarget !== selectionKey()) {
+    confirmError("Another run is selected now, so nothing was sent. Cancel and check the run.");
+    return;
+  }
   if (copy.typed && elements["confirm-run-id"].value !== run.id) return;
   const handler = confirmHandler;
+  const token = confirmToken;
+  // Escape closes the dialog without passing through closeConfirmation.
+  const current = () => token === confirmToken && elements["confirm-dialog"].open;
   elements["confirm-submit"].disabled = true;
   confirmError(null);
   confirmPending(copy.progress);
@@ -152,12 +179,19 @@ export async function submitConfirmation(): Promise<void> {
       await postAction(action, { confirm_run_id: elements["confirm-run-id"].value });
       showToast(copy.notice, "notice");
     }
-    closeConfirmation();
-    afterClose?.();
+    if (current()) {
+      closeConfirmation();
+      afterClose?.();
+    }
   } catch (error) {
+    if (!current()) return showError(error);
     confirmError(error instanceof Error ? error.message : "The action could not be completed.");
+    // Disabling the submit button dropped focus to the page.
+    elements[copy.typed ? "confirm-run-id" : "confirm-cancel"].focus();
   } finally {
-    confirmPending(null);
-    elements["confirm-submit"].disabled = false;
+    if (current()) {
+      confirmPending(null);
+      elements["confirm-submit"].disabled = false;
+    }
   }
 }

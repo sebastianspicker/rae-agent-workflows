@@ -77,7 +77,7 @@ function eventRecord(
   const record = {
     seq: records.length + 1,
     ts: new Date().toISOString(),
-    phase: run.current_phase,
+    phase: run.current_phase ?? undefined,
     event,
     status,
   };
@@ -89,6 +89,33 @@ function eventRecord(
 function findRun(store: DemoFixtures, runId: string | undefined): OperatorRun {
   const run = store.runs.find((item) => item.id === runId);
   return run ?? fail("mock run not found");
+}
+
+/** The server's control rules; in the demo every active run counts as the console's own. */
+function demoControls(run: OperatorRun): Record<string, boolean> {
+  const status = run.status ?? "";
+  const denied = (run.checkpoints ?? []).some((item) =>
+    ["pending", "rejected", "escalated"].includes(item.status ?? ""),
+  );
+  return {
+    stop: ["running", "waiting"].includes(status),
+    interrupt: run.runtime_active === true,
+    resume:
+      !run.runtime_active &&
+      !denied &&
+      ["running", "waiting", "stop-requested", "stopped", "blocked", "interrupted"].includes(
+        status,
+      ),
+    cleanup:
+      !run.runtime_active &&
+      run.workspace_mode === "git-worktree" &&
+      ["stopped", "blocked", "interrupted", "completed"].includes(status),
+  };
+}
+
+/** The full task travels only with the single-run response. */
+function withoutFullTask({ task_full: _full, ...row }: OperatorRun): OperatorRun {
+  return row as OperatorRun;
 }
 
 function assertDemoResumable(run: OperatorRun): void {
@@ -105,26 +132,28 @@ function runMutation(
   const actionName = action ?? "";
   if (["interrupt", "cleanup"].includes(actionName) && body.confirm_run_id !== run.id)
     fail("confirmation does not match the selected mock run", 400);
+  const allowed = demoControls(run);
   if (action === "stop") {
-    run.status = "stop-requested";
-    run.runtime_active = true;
-    run.controls = { stop: false, resume: true, interrupt: true, cleanup: false };
+    if (!allowed.stop && run.status !== "stop-requested")
+      fail("mock run cannot stop in its current state", 409);
+    // Without a process nothing is left to act on the request.
+    run.status = run.runtime_active ? "stop-requested" : "stopped";
   } else if (action === "resume") {
     assertDemoResumable(run);
     run.status = "running";
     run.runtime_active = true;
-    run.controls = { stop: true, resume: false, interrupt: true, cleanup: false };
   } else if (action === "interrupt") {
+    if (!allowed.interrupt) fail("mock run has no active process to interrupt", 409);
     run.status = "interrupted";
     run.runtime_active = false;
-    run.controls = { stop: false, resume: true, interrupt: false, cleanup: true };
   } else if (action === "cleanup") {
+    if (!allowed.cleanup) fail("mock run cannot be cleaned up in its current state", 409);
     run.status = "cleaned";
     run.runtime_active = false;
-    run.controls = { stop: false, resume: false, interrupt: false, cleanup: false };
   } else if (action === "checkpoint-decision") {
     decideDemoCheckpoint(run, body);
   } else fail("mock action not found");
+  run.controls = demoControls(run);
   eventRecord(
     store,
     run,
@@ -162,12 +191,6 @@ function decideDemoCheckpoint(run: OperatorRun, body: JsonRecord): void {
   };
   run.needs_human_decision = false;
   run.status = outcome === "approved" ? "running" : "blocked";
-  run.controls = {
-    stop: outcome === "approved",
-    resume: outcome === "approved" && !run.runtime_active,
-    interrupt: false,
-    cleanup: outcome !== "approved",
-  };
 }
 
 function workflowSummary(record: WorkflowRecord): Record<string, unknown> {
@@ -262,6 +285,8 @@ export function createDemoTransport(
     const parts = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
     if (parts[0] !== "projects") return fail("mock API path must start with projects");
     if (parts.length === 1 && method === "GET") return { projects: clone(store.projects) };
+    if (!store.projects.some((project) => project.id === parts[1]))
+      return fail("mock project not found");
     if (parts[2] === "execution-profiles" && method === "GET")
       return { profiles: clone(store.profiles) };
     if (parts[2] === "workflows")
@@ -285,11 +310,18 @@ export function createDemoTransport(
                   checkpoints: _checkpoints,
                   workflow: _workflow,
                   graph_health: _graph,
-                  controls: _controls,
+                  controls,
+                  task_full: _full,
                   ...summary
-                }) => summary,
+                }) => ({
+                  ...summary,
+                  controls: {
+                    stop: controls?.stop === true,
+                    interrupt: controls?.interrupt === true,
+                  },
+                }),
               )
-            : page;
+            : page.map(withoutFullTask);
         return {
           runs: clone(runs),
           next_cursor:
@@ -304,10 +336,11 @@ export function createDemoTransport(
       store.runs.unshift(run);
       store.events[run.id] = [];
       eventRecord(store, run, "mock run created", "pending");
-      return { run: clone(run) };
+      return { accepted: true, run_id: run.id };
     }
     const run = findRun(store, parts[3]);
-    if (parts.length === 4 && method === "GET") return { run: clone(run) };
+    if (parts.length === 4 && method === "GET")
+      return { run: clone({ ...run, task_full: run.task_full ?? run.task }) };
     if (parts[4] === "events" && method === "GET") {
       const after = Number(url.searchParams.get("after") ?? 0);
       const remaining = (store.events[run.id] ?? []).filter((item) => item.seq > after);
@@ -350,9 +383,10 @@ export function createDemoTransport(
 function baseDemoRun(task: string, suffix: number): OperatorRun {
   return {
     id: `run-demo-new-${suffix}`,
-    task: task || "Untitled mock run",
+    task: task.split("\n")[0]?.slice(0, 240) || "Untitled mock run",
+    task_full: task || "Untitled mock run",
     branch: "rae/mock-run",
-    workspace_mode: "isolated",
+    workspace_mode: "git-worktree",
     workspace_label: "Mock worktree",
     status: "running",
     runtime_active: true,

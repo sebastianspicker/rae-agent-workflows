@@ -8,21 +8,18 @@ is defined by the stylesheets under `static/css/`.
 
 ## Task and evidence review
 
-A selected run opens with its status, run ID, task and provenance (branch,
-workflow and revision, worktree, start and update times), followed by a metrics
-strip: gates passed, projected artifacts, agent calls, input and output tokens
-and estimated cost.
+A selected run opens with its task, run ID and branch. Below it, one column shows:
 
-Below the strip are two columns:
+- what is happening now: the pending decision with its rationale field, or the
+  current step, result or failure, and the run controls that apply;
+- the record of the run, newest first: steps with their gate state and evidence
+  reference, and the human decisions between them;
+- run details (workflow, times, gates, artifacts, tokens, cost, files) and the
+  event log, both closed until opened.
 
-- The telemetry column holds the phase and gate ledger, the evidence references
-  with their recorded gate states, and the live event stream.
-- The operator column beside it holds the lifecycle (task, checkpoint,
-  execution and hand-off, drawn from recorded run state only; it does not
-  estimate progress), the checkpoint decision and the run controls.
-
-Interface text uses the system sans; recorded values such as IDs, references,
-digests, counts and timestamps use IBM Plex Mono.
+The page shows recorded state only and does not estimate progress. Interface text
+uses Atkinson Hyperlegible Next, recorded values such as IDs, references and
+digests Atkinson Hyperlegible Mono.
 
 Approval saves its outcome and rationale. Resume is a separate action enabled by
 the server's current run controls. Draft rationale survives background updates
@@ -32,23 +29,25 @@ submission.
 Completed runs retain references for local report and worktree-diff inspection.
 Completion does not publish or release changes.
 
-- Stop, Interrupt and Clean up are under **Run controls**.
-- The complete revision-controlled workflow editor remains under **Workflow
-  editor**.
-- **All runs** exposes the catalogue, search, state filters (All, Active, Needs
-  decision, Completed, Blocked) and new-run form; Blocked means a failure, while
-  human holds are under Needs decision.
+- Resume, Stop, Interrupt and Clean up appear when the run offers them.
+- **Workflows** in the top bar opens the workflow editor. It needs no run.
+- **All runs** opens the catalogue with search and a **Show** list (All, Active,
+  Needs decision, Completed, Blocked). Blocked means a failure, while human holds
+  are under Needs decision. A run whose process has gone shows "Not running" and
+  is not listed as active.
 - `Cmd+K` on macOS or `Ctrl+K` elsewhere opens run search and focuses it.
 - Copy controls copy displayed references without reading local files.
-- At 1440 px and wider the catalogue stays beside the selected record.
+- From 1024 px the catalogue stays beside the selected record.
 
 While the tab is visible the console re-reads run summaries every 10 seconds.
-A top-bar "N decisions pending" button filters the catalogue to runs waiting on
-a human decision, and the page title gains an `(N)` prefix.
+A top-bar "N decisions waiting" button clears the search and lists the runs that
+wait for a human decision, and the page title gains an `(N)` prefix. A failed run
+list or run detail offers **Retry**.
 
 The connection pill reports the health of the catalogue refresh and the live
 event stream. The stream reconnects after the server's routine 15-second cycle
-silently and after errors with capped exponential backoff.
+silently and after errors with capped exponential backoff. Events pause while a
+run is in a write phase and return by themselves. Stop works during a write phase too.
 
 Run controls are never disabled by event-log errors, and Stop and Interrupt stay
 available from the catalogue row while run details are loading or unavailable
@@ -58,11 +57,11 @@ notices expire.
 
 Without a stored choice the theme follows the operating system live; the theme
 control stores a chosen light or dark preference when browser storage is
-available. Narrow windows stack telemetry before the decision. State is always
-given in text as well as colour.
+available. A pending decision comes first at every width. State is always given in
+text as well as colour.
 
-The console self-hosts IBM Plex Mono, licensed under the SIL Open Font License,
-under `static/fonts/` with its licence. The server's content security policy
+The console self-hosts Atkinson Hyperlegible Next and Mono, licensed under the SIL
+Open Font License, under `static/fonts/` with its licence. The server's content security policy
 allows same-origin fonts only (`font-src 'self'`); no asset is loaded from
 another origin.
 
@@ -103,7 +102,7 @@ event stream, and mutations live only in the browser. It has no repository or
 filesystem access, makes no backend API calls, and exposes no live or publish
 controls.
 
-The build also emits `demo/tour.html`, a screenshot tour of the workflow editor
+The build also emits `demo/tour.html`, which shows the captures of a waiting run
 at desktop and mobile widths. The demo banner links to it.
 
 Build the static output into the safe default temporary directory:
@@ -139,12 +138,17 @@ npm --workspace @rae/operator run build
 
 ## Screenshots
 
-Sanitized layout captures use the maintained CSS and fixture data. They are not
-evidence from a real run:
+The captures come from the browser-only demo with fixture data, not from a real
+run. After a change to the interface, build the package and regenerate them with a
+local headless Chrome:
 
-![Workflow editor desktop fixture](docs/screenshots/evidence-dossier-desktop.png)
+```bash
+node apps/operator/dist/scripts/screenshots.js /path/to/chrome-headless-shell
+```
 
-![Workflow editor mobile fixture](docs/screenshots/evidence-dossier-mobile.png)
+![Run that waits for a decision, 1440 px wide](docs/screenshots/run-decision-desktop.png)
+
+![The same run, 390 px wide](docs/screenshots/run-decision-mobile.png)
 
 ## Remote upstream mode
 
@@ -171,6 +175,9 @@ restarting the console.
 
 Remote mode is a fixed API relay, not a general proxy.
 
+- An upstream exchange times out after 15 s, or 65 s for cleanup. A timed-out
+  state change may still complete upstream: the 504 says that the outcome is
+  unknown, so refresh the run.
 - It rejects redirects and forwards only the `/api/v1` methods used by this
   console, including the listed run, event, control, and workflow-editor routes.
 - Request bodies are limited to 64 KiB and upstream responses to 1 MiB.
@@ -233,7 +240,9 @@ Other request rules:
 The console never accepts in-place execution, command providers, environment
 overrides, raw trace access, forced cleanup, commit, push, or publish controls.
 
-Cleanup delegates to the pipeline's ownership- and dirty-state-validating
+Cleanup is offered only for `git-worktree` runs that are stopped, blocked,
+interrupted or completed and have no live process; otherwise it returns `409`.
+It delegates to the pipeline's ownership- and dirty-state-validating
 worktree cleanup operation. It waits for that operation and returns `200` with
 `{ "accepted": true, "run_id": "…", "exit_code": 0 }`; a non-zero exit or the
 60-second timeout returns `409` with a scrubbed reason. While a cleanup is in
@@ -244,7 +253,9 @@ A run counts as active (`runtime_active`, workflow edits blocked) only while the
 owner recorded in its `autonomous.lock` is alive. After a crash the stale lock
 no longer blocks workflow edits, and Resume is offered for `running` and
 `stop-requested` runs whose owner is gone; the engine's resume clears the stop
-request. A `waiting` run always counts as active. A task containing a NUL byte
+request. A `waiting` run always counts as active. Stop on a run that has no
+live process records `stopped` at once, because nothing is left to act on the
+request. A task containing a NUL byte
 is rejected with `400`.
 
 Compatibility note: earlier versions answered cleanup with `202` and
@@ -264,22 +275,32 @@ node and edge controls, analyzes unsaved revisions, and loads validated proposal
 jobs into the unsaved editor. Saving a revision and activating its exact digest
 remain separate human actions. Workflow 2.0 and experimental 2.2 stay available
 through the expert JSON view. Registry mutations are rejected while any
-allowlisted project run is active.
+allowlisted project run is active or waiting; a lock left by a process that has
+ended does not count. Replacing unsaved edits asks first, and the
+Delete key acts only in the node and edge lists.
 
 Proposal creation is asynchronous. A request accepts only `task`, optional
 `base_revision`, and optional `execution_profile_id`; task text is limited to
 32 KiB and the in-memory queue holds at most 12 jobs, of which at most four run
 a provider at once. Job lookups are scoped to the project and workflow that
-created the job. The result is validated before it is returned to the editor.
+created the job. The result is validated before it is returned to the editor. You
+can stop waiting for it, and unsaved edits are kept until you choose
+**Load proposal**.
 The proposal endpoint does not save a revision, activate a digest, or start a
 run.
 
 Run projections include bounded graph health counts when a projection exists:
 availability, validation state, node and edge counts, stale-source count, and
-stale-memory and unresolved-conflict counts. The API does not expose raw graph
+stale-memory and unresolved-conflict counts, which are `null` when memory state
+cannot be read. The API does not expose raw graph
 records, absolute paths, prompts, provider metadata, or untrusted memory text.
 
-Only one process started by a server instance may be active at once.
+Only one process started by a server instance may be active at once. The console
+treats a run as that process's run only when the run's `autonomous.lock` records
+its PID, so a start can answer with `run_id: null`. If that process exits while
+its run is still `running`, the console records `interrupted`; a `waiting` run
+stays waiting. It never changes a run whose lock belongs to another live
+process.
 
 Interrupt signals that owned process group, records `interrupted` after it
 exits, and removes an autonomous lock only when its recorded PID matches the
@@ -290,7 +311,7 @@ reusing an interrupted run. A repeated interrupt restarts the SIGTERM (10 s) and
 SIGKILL (20 s) escalation for the same process instead of adding a second set of
 timers.
 
-Start returns as soon as the new run directory is recorded, or reports an early
+Start returns as soon as the new run is recorded and locked, or reports an early
 engine exit within 2 seconds. Start defaults to checkpoints before both mutation
 and release.
 
@@ -305,6 +326,21 @@ Run pages use opaque timestamp-and-ID keyset cursors, with pagination applied
 before detail loading. The browser initially loads 100 summaries and offers
 further pages without discarding the selected run. Legacy runs whose only start
 timestamp is in their trace still read that trace to preserve ordering.
+
+Summary rows carry `controls.stop` and `controls.interrupt`. The single-run
+response adds `task_full`, the whole task up to 32 KiB; `task` is its first line,
+up to 240 characters. For a blocked run, `blocked_reason` holds the recorded
+engine error without known secret forms and local paths, up to 500 characters.
+
+For a graph-native run, `current_phase` is the node of the newest node event, and
+`phase_order` and `gates` list only the workflow's gate nodes. Both can be empty.
+
+A run whose state files cannot be read or parsed appears with status
+`unreadable` and offers no controls; the other runs stay listed.
+
+While a write phase is guarded, the run shows the last summary read before the
+phase with status `phase-active` and `null` for values that are not known. Its
+events and stream requests answer `409` with code `phase_active`.
 
 The console loads selected-run details separately. Event pages use physical
 JSONL line cursors:

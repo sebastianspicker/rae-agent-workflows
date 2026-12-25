@@ -205,7 +205,7 @@ export async function createWorkerRequest({
           "idempotency-key": idempotencyKey,
         },
         redirect: "error",
-        body: JSON.stringify(requestBody),
+        body: JSON.stringify(requestBody, storableJson),
         signal: AbortSignal.any(signals),
       };
       const response = fetchImpl
@@ -223,6 +223,25 @@ export async function createWorkerRequest({
       controller.abort();
     }
   };
+}
+
+function storableText(value: string) {
+  // In a /u regex a surrogate class matches only unpaired surrogates.
+  return value.replaceAll("\0", "\uFFFD").replace(/\p{Surrogate}/gu, "\uFFFD");
+}
+
+/** The control plane refuses U+0000 and unpaired surrogates, so no request may carry them. */
+function storableJson(_key: string, value: unknown) {
+  if (typeof value === "string") return storableText(value);
+  if (!isRecord(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([name, item]) => [storableText(name), item]),
+  );
+}
+
+/** Cuts without splitting a surrogate pair. */
+function truncate(value: string, limit: number) {
+  return value.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "");
 }
 
 /** Digest format the worker sends: a lowercase sha256 in hex (the server only checks the length of 64). */
@@ -405,7 +424,7 @@ function rejectionSummary(status: number | null, body: unknown) {
     body && typeof body === "object" && "error" in body && typeof body.error === "string"
       ? `: ${body.error}`
       : "";
-  return `result rejected by the control plane (${status})${reason}`.slice(0, 500);
+  return truncate(`result rejected by the control plane (${status})${reason}`, 500);
 }
 
 const FAILURE_MESSAGE_LIMIT = 500;
@@ -417,7 +436,7 @@ function executionFailureMessage(error: unknown) {
     .replace(/(?<![\w.:/-])(?:[A-Za-z]:\\|~\/|\/)[^\s"'`),;]+/g, "[path]")
     .replace(/\b[A-Za-z0-9_-]{32,}\b/g, "[redacted]")
     .trim();
-  return scrubbed.slice(0, FAILURE_MESSAGE_LIMIT) || "worker execution failed";
+  return truncate(scrubbed, FAILURE_MESSAGE_LIMIT) || "worker execution failed";
 }
 
 /** A bounded, redacted `code: error` reason taken from a control-plane error body. */
@@ -425,7 +444,7 @@ function responseReason(body: unknown) {
   if (!body || typeof body !== "object") return "";
   const { code, error } = body as { code?: unknown; error?: unknown };
   const parts = [code, error].filter((part): part is string => typeof part === "string" && !!part);
-  return redactText(parts.join(": ")).replace(/\s+/g, " ").slice(0, 500);
+  return truncate(redactText(parts.join(": ")).replace(/\s+/g, " "), 500);
 }
 
 function withReason(prefix: string, body: unknown) {
@@ -441,7 +460,7 @@ function responseCode(body: unknown) {
 
 /** A bounded, redacted reason recorded in the attempt report for a failed artifact upload. */
 function artifactFailure(text: string) {
-  return redactText(text).replace(/\s+/g, " ").trim().slice(0, FAILURE_MESSAGE_LIMIT);
+  return truncate(redactText(text).replace(/\s+/g, " ").trim(), FAILURE_MESSAGE_LIMIT);
 }
 
 /**
@@ -596,7 +615,11 @@ export async function runWorker({
     }
   };
 
-  const runClaim = async (claim: Claim, claimSent: number): Promise<Error | null> => {
+  const runClaim = async (
+    claim: Claim,
+    claimSent: number,
+    replayed: boolean,
+  ): Promise<Error | null> => {
     const fields = { nodeId: claim.nodeId, attemptId: claim.attemptId, fence: claim.fence };
     const leaseMs = claim.leaseSeconds * 1000;
     const heartbeatMs = claim.heartbeatSeconds * 1000;
@@ -605,6 +628,25 @@ export async function runWorker({
     let leaseDeadline = claimSent + leaseMs;
     let leaseLost = false;
     let fatal: Error | null = null;
+    const beat = (options: RequestCallOptions) =>
+      call(
+        "/api/v2/workers/heartbeat",
+        { workerId, nodeId: claim.nodeId, fence: claim.fence },
+        `heartbeat:${claim.attemptId}:${claim.fence}:${crypto.randomUUID()}`,
+        { timeoutMs: Math.min(REQUEST_TIMEOUT_MS, heartbeatMs), ...options },
+      );
+    // A replayed key can be answered long after its first send; only a renewal then shows that the
+    // lease is still held. Without it the first regular heartbeat would come too late.
+    if (replayed && now() + heartbeatMs >= leaseDeadline) {
+      const sent = now();
+      const { status } = await beat(shutdown);
+      const action = workerAction("heartbeat", status);
+      if (action !== "continue") {
+        logger("warn", "lease lost; abandoning claim", { ...fields, status });
+        return action === "exit" ? new Error(`heartbeat failed: ${status}`) : null;
+      }
+      leaseDeadline = sent + leaseMs;
+    }
     const abort = new AbortController();
     const loseLease = () => {
       leaseLost = true;
@@ -628,12 +670,7 @@ export async function runWorker({
         );
         if (abort.signal.aborted) break;
         const sent = now();
-        const { status } = await call(
-          "/api/v2/workers/heartbeat",
-          { workerId, nodeId: claim.nodeId, fence: claim.fence },
-          `heartbeat:${claim.attemptId}:${claim.fence}:${crypto.randomUUID()}`,
-          { timeoutMs: Math.min(REQUEST_TIMEOUT_MS, heartbeatMs), signal: abort.signal },
-        );
+        const { status } = await beat({ signal: abort.signal });
         if (abort.signal.aborted) break;
         const action = workerAction("heartbeat", status);
         if (action === "continue") {
@@ -805,12 +842,15 @@ export async function runWorker({
   };
 
   await register();
+  // Kept until a valid claim reply arrives, so a retry replays a claim whose reply was lost.
+  let pending: { key: string; sent: number } | null = null;
   while (!signal?.aborted) {
-    const claimSent = now();
+    const replayed = pending !== null;
+    pending ??= { key: `claim:${workerId}:${crypto.randomUUID()}`, sent: now() };
     const claimed = await call(
       "/api/v2/workers/claim",
       { workerId, longPollSeconds: 25 },
-      `claim:${workerId}:${crypto.randomUUID()}`,
+      pending.key,
       shutdown,
     );
     const action = workerAction("claim", claimed.status, responseCode(claimed.body));
@@ -843,6 +883,8 @@ export async function runWorker({
       continue;
     }
     transientFailures = 0;
+    const { sent: claimSent } = pending;
+    pending = null;
     const { claim } = parsedClaim.data;
     if (!claim) {
       await pause(IDLE_POLL_MS);
@@ -857,7 +899,7 @@ export async function runWorker({
         received: { leaseSeconds: claim.leaseSeconds, heartbeatSeconds: claim.heartbeatSeconds },
         effective: timing,
       });
-    const fatal = await runClaim({ ...claim, ...timing }, claimSent);
+    const fatal = await runClaim({ ...claim, ...timing }, claimSent, replayed);
     if (fatal) throw fatal;
   }
 }

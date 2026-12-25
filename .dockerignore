@@ -14,6 +14,21 @@ site
 **/.runtime
 **/.characterization
 
+# Credentials and agent files, matching .gitignore
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*.p12
+**/id_rsa*
+**/id_ed25519*
+**/credentials.json
+**/.npmrc
+**/.netrc
+**/.claude
+**/.codex
+**/.agents
+
 # Private tests, fixtures, and local test helpers
 **/test
 **/tests

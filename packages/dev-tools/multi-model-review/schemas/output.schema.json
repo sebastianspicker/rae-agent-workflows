@@ -44,6 +44,29 @@
         "suggestion": { "type": "string" }
       }
     },
+    "dedupFinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "category", "description", "severity", "source_models"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "category": { "type": "string", "minLength": 1 },
+        "description": { "type": "string", "minLength": 1 },
+        "severity": { "type": "string", "enum": ["critical", "high", "medium", "low", "info"] },
+        "evidence": { "type": "string" },
+        "suggestion": { "type": "string" },
+        "source_models": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "minItems": 1
+        },
+        "trace_id": { "type": "string", "minLength": 1 },
+        "covers_requirement_ids": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
     "reviewData": {
       "type": "object",
       "additionalProperties": false,
@@ -73,22 +96,7 @@
         },
         "deduplicated_findings": {
           "type": "array",
-          "items": {
-            "allOf": [
-              { "$ref": "#/$defs/finding" },
-              {
-                "type": "object",
-                "required": ["source_models"],
-                "properties": {
-                  "source_models": {
-                    "type": "array",
-                    "items": { "type": "string", "minLength": 1 },
-                    "minItems": 1
-                  }
-                }
-              }
-            ]
-          }
+          "items": { "$ref": "#/$defs/dedupFinding" }
         },
         "fact_checks": {
           "type": "array",

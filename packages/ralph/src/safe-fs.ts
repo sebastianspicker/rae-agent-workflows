@@ -4,11 +4,27 @@ import { randomUUID } from "node:crypto";
 import { openFileAt, openParent, openRoot, renameAt, unlinkAt } from "@rae/fs-bridge";
 import { safeRelativePath } from "./util.js";
 
+/** Permissions of the regular file about to be replaced, so a rewrite does not change them. */
+function existingMode(parentFd: number, name: Buffer): number | undefined {
+  let fd: number;
+  try {
+    fd = openFileAt(parentFd, name, "read");
+  } catch {
+    return undefined;
+  }
+  try {
+    const stat = fstatSync(fd);
+    return stat.isFile() ? stat.mode & 0o777 : undefined;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function atomicWriteRelative(
   root: string,
   relative: string,
   content: string | Buffer,
-  mode = 0o600,
+  mode?: number,
 ): void {
   const safe = safeRelativePath(relative);
   const rootFd = openRoot(root);
@@ -20,7 +36,7 @@ export function atomicWriteRelative(
     temporary = Buffer.from(`.${process.pid}.${randomUUID()}.tmp`);
     const fd = openFileAt(parentFd, temporary, "create");
     try {
-      fchmodSync(fd, mode);
+      fchmodSync(fd, mode ?? existingMode(parentFd, parent.name) ?? 0o600);
       const bytes = Buffer.isBuffer(content) ? content : Buffer.from(content);
       let offset = 0;
       while (offset < bytes.length) offset += writeSync(fd, bytes, offset, bytes.length - offset);

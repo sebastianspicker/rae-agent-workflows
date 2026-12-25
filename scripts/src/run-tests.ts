@@ -1,23 +1,25 @@
 #!/usr/bin/env node
 /** Run every workspace test suite sequentially and stop at the first failing suite. */
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { repositoryRoot } from "./repository-files.js";
 import { assertNodeRuntime } from "./node-runtime.js";
 
-const suites = [
-  "@rae/engine",
-  "@rae/operator",
-  "apps/platform",
-  "@rae/ralph",
-  "@rae/agent-profiles",
-  "@rae/coauthor-trailer-cleaner",
-  "@rae/repository-tools",
-  "@rae/dev-tool-verification",
-  "@rae/fs-bridge",
-] as const;
+/** Every suite with the directory its compiled tests land in. */
+const suites = {
+  "@rae/engine": "packages/engine/dist/test",
+  "@rae/operator": "apps/operator/dist/tests",
+  "apps/platform": "apps/platform/test",
+  "@rae/ralph": "packages/ralph/dist/tests",
+  "@rae/agent-profiles": "profiles/agent-environments/dist/test",
+  "@rae/coauthor-trailer-cleaner": "tools/repo-hygiene/coauthor-trailer-cleaner/dist/test",
+  "@rae/repository-tools": "scripts/dist",
+  "@rae/dev-tool-verification": "packages/dev-tools/dist/tests",
+  "@rae/fs-bridge": "packages/fs-bridge/dist/test",
+} as const;
+type Suite = keyof typeof suites;
 
 export interface TestSuiteOptions {
   /** Skip the separately installed platform even when its dependencies are present. */
@@ -27,20 +29,40 @@ export interface TestSuiteOptions {
 export interface SuitePlan {
   /** Suites to run, in order. */
   run: string[];
-  /** Why the platform suite is skipped, when it is. */
-  skipped?: string;
+  /** One line per skipped suite, with the reason. */
+  skipped: string[];
 }
 
-/** Pure suite-list decision: the platform runs only when requested and installed. */
-export function planSuites(options: TestSuiteOptions, platformInstalled: boolean): SuitePlan {
-  if (options.skipPlatform || !platformInstalled)
-    return {
-      run: suites.filter((suite) => suite !== "apps/platform"),
-      skipped: options.skipPlatform
-        ? "SKIPPED apps/platform: excluded by the caller"
-        : "SKIPPED apps/platform: dependencies not installed (run: npm ci --prefix apps/platform --ignore-scripts)",
-    };
-  return { run: [...suites] };
+/**
+ * Pure suite-list decision. The platform runs only when requested and installed, and a suite
+ * without tests is reported as skipped: `node --test` passes when its pattern matches no file, and
+ * the public repository does not contain the tests.
+ */
+export function planSuites(
+  options: TestSuiteOptions,
+  platformInstalled: boolean,
+  hasTests: (suite: string) => boolean,
+): SuitePlan {
+  const plan: SuitePlan = { run: [], skipped: [] };
+  for (const suite of Object.keys(suites)) {
+    if (suite === "apps/platform" && options.skipPlatform)
+      plan.skipped.push("SKIPPED apps/platform: excluded by the caller");
+    else if (suite === "apps/platform" && !platformInstalled)
+      plan.skipped.push(
+        "SKIPPED apps/platform: dependencies not installed (run: npm ci --prefix apps/platform --ignore-scripts)",
+      );
+    else if (!hasTests(suite))
+      plan.skipped.push(`SKIPPED ${suite}: this checkout contains no tests for it`);
+    else plan.run.push(suite);
+  }
+  return plan;
+}
+
+function suiteHasTests(suite: string): boolean {
+  const directory = resolve(repositoryRoot, suites[suite as Suite]);
+  return (
+    existsSync(directory) && readdirSync(directory).some((name) => /\.test\.[jt]s$/.test(name))
+  );
 }
 
 /** Runs a command with inherited stdio, forwarding SIGINT/SIGTERM to the child until it exits. */
@@ -76,14 +98,15 @@ export async function run(command: string, args: string[], cwd = repositoryRoot)
   });
 }
 
-/** Returns true when the platform suite was skipped, so callers can report a partial result. */
-export async function runTestSuites(options: TestSuiteOptions = {}): Promise<boolean> {
+/** Returns the skipped suites, so callers can report a partial result. */
+export async function runTestSuites(options: TestSuiteOptions = {}): Promise<string[]> {
   assertNodeRuntime();
   const plan = planSuites(
     options,
     existsSync(resolve(repositoryRoot, "apps/platform/node_modules")),
+    suiteHasTests,
   );
-  if (plan.skipped) console.log(plan.skipped);
+  for (const line of plan.skipped) console.log(line);
   for (const suite of plan.run) {
     const args =
       suite === "apps/platform"
@@ -96,13 +119,13 @@ export async function runTestSuites(options: TestSuiteOptions = {}): Promise<boo
       throw new Error(`${suite} tests failed: ${reason}`);
     }
   }
-  return plan.skipped !== undefined;
+  return plan.skipped;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const skipped = await runTestSuites();
-    if (skipped) console.log("TESTS: PARTIAL (platform skipped)");
+    if (skipped.length) console.log(`TESTS: PARTIAL (${skipped.length} suites skipped)`);
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;

@@ -18,6 +18,7 @@ import {
 import { createHash, randomUUID } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import {
   mkdirAt,
   openDirectoryAt,
@@ -32,6 +33,7 @@ import {
   unlinkAt,
 } from "@rae/fs-bridge";
 import { EXIT, RalphError, errorMessage } from "./errors.js";
+import { processStart, recycledPid } from "./lock.js";
 import { atomicJson, canonicalDirectory, isoUtcCompact, isWithin, sha256 } from "./util.js";
 import type {
   Identity,
@@ -43,6 +45,39 @@ import type {
 
 const FORMAT = 4 as const;
 const FILE_MODE = 0o7777;
+/** How often a file that changed while it was copied is copied again. */
+const SNAPSHOT_RETRIES = 3;
+/** Longest uninterrupted stretch of copying before signals are handled. */
+const YIELD_MS = 25;
+/** Longest symlink chain followed when a promoted link is resolved. */
+const SYMLINK_HOPS = 40;
+/** Error codes that mean a path's parent directory was moved or replaced. */
+const MISSING_PARENT = ["ENOENT", "ENOTDIR", "ELOOP"];
+
+/** Long filesystem work that pauses between steps, so it can run with or without yielding. */
+type Work<T = void> = Generator<void, T, void>;
+
+function drain<T>(work: Work<T>): T {
+  for (;;) {
+    const step = work.next();
+    if (step.done) return step.value;
+  }
+}
+
+/** Runs work while letting signal handlers run; an abort unwinds it at the next pause. */
+async function drainYielding<T>(work: Work<T>, signal?: AbortSignal): Promise<T> {
+  let resumed = 0;
+  for (;;) {
+    if (signal?.aborted)
+      work.throw(new RalphError("interrupted while copying the repository", EXIT.general));
+    const step = work.next();
+    if (step.done) return step.value;
+    if (Date.now() - resumed >= YIELD_MS) {
+      await nextTurn();
+      resumed = Date.now();
+    }
+  }
+}
 
 function code(error: unknown): string | undefined {
   return (error as NodeJS.ErrnoException)?.code;
@@ -231,10 +266,24 @@ function validateJournalOperations(journal: TransactionJournal): void {
   }
   if (journal.active !== null) decoded(journal.active);
   for (const operation of journal.evidence) validateOperation(operation);
+  if (journal.dropped !== undefined) {
+    if (!Array.isArray(journal.dropped))
+      throw new RalphError("transaction dropped paths are invalid", EXIT.scope);
+    for (const path of journal.dropped) manifestPath({ path }, "dropped");
+  }
+  const provider = journal.provider;
+  if (
+    provider !== undefined &&
+    (!Number.isSafeInteger(provider?.pgid) ||
+      provider.pgid <= 1 ||
+      (provider.started !== undefined && !Number.isSafeInteger(provider.started)))
+  )
+    throw new RalphError("transaction provider record is invalid", EXIT.scope);
 }
 
 type EntryKind = { kind: ManifestEntry["kind"]; fd?: number; target?: Buffer };
-function openKind(parentFd: number, name: Buffer): EntryKind {
+function openKind(parentFd: number, name: Buffer, label = name.toString()): EntryKind {
+  let denied = false;
   try {
     return { kind: "dir", fd: openDirectoryAt(parentFd, name) };
   } catch (error) {
@@ -246,18 +295,19 @@ function openKind(parentFd: number, name: Buffer): EntryKind {
     const fd = openFileAt(parentFd, name, "read");
     if (fstatSync(fd).nlink !== 1) {
       closeSync(fd);
-      throw new RalphError(`hard-linked file is not supported: ${name.toString()}`, EXIT.scope);
+      throw new RalphError(`hard-linked file is not supported: ${label}`, EXIT.scope);
     }
     return { kind: "file", fd };
   } catch (error) {
     if (error instanceof RalphError) throw error;
     if (!["ELOOP", "EINVAL", "ENXIO", "EACCES", "EPERM"].includes(code(error) ?? "")) throw error;
+    denied = ["EACCES", "EPERM"].includes(code(error) ?? "");
     try {
       const linked = openLinkedFileAt(parentFd, name);
       const links = fstatSync(linked).nlink;
       closeSync(linked);
       if (links !== 1)
-        throw new RalphError(`hard-linked file is not supported: ${name.toString()}`, EXIT.scope);
+        throw new RalphError(`hard-linked file is not supported: ${label}`, EXIT.scope);
     } catch (linkedError) {
       if (linkedError instanceof RalphError) throw linkedError;
     }
@@ -265,11 +315,14 @@ function openKind(parentFd: number, name: Buffer): EntryKind {
   try {
     return { kind: "symlink", target: readLinkAt(parentFd, name) };
   } catch {
-    throw new RalphError(`special file is not supported: ${name.toString()}`, EXIT.scope);
+    throw new RalphError(
+      denied ? `file is not readable: ${label}` : `special file is not supported: ${label}`,
+      EXIT.scope,
+    );
   }
 }
 
-function hashFd(fd: number): { sha256: string; size: number } {
+function* hashFd(fd: number): Work<{ sha256: string; size: number }> {
   const digest = createHash("sha256");
   const buffer = Buffer.allocUnsafe(1024 * 1024);
   let size = 0;
@@ -278,32 +331,33 @@ function hashFd(fd: number): { sha256: string; size: number } {
     if (!count) break;
     digest.update(buffer.subarray(0, count));
     size += count;
+    yield;
   }
   return { sha256: digest.digest("hex"), size };
 }
 
-function manifestFromFd(rootFd: number, exclusions: Buffer[] = []): ManifestEntry[] {
+function* manifestFromFd(rootFd: number, exclusions: Buffer[] = []): Work<ManifestEntry[]> {
   const result: ManifestEntry[] = [];
-  const walk = (directoryFd: number, prefix: Buffer): void => {
+  function* walk(directoryFd: number, prefix: Buffer): Work {
     const names = readDirectory(directoryFd).sort(Buffer.compare);
     for (const name of names) {
       const path = prefix.length ? Buffer.concat([prefix, Buffer.from("/"), name]) : name;
       if (exclusions.some((excluded) => under(path, excluded))) continue;
       if (name.equals(Buffer.from(".git")))
         throw new RalphError(`nested repository is not supported: ${path.toString()}`, EXIT.scope);
-      const opened = openKind(directoryFd, name);
+      const opened = openKind(directoryFd, name, path.toString());
       if (opened.kind === "dir" && opened.fd !== undefined) {
         try {
           const stat = fstatSync(opened.fd);
           result.push({ path: encoded(path), kind: "dir", mode: stat.mode & FILE_MODE });
-          walk(opened.fd, path);
+          yield* walk(opened.fd, path);
         } finally {
           closeSync(opened.fd);
         }
       } else if (opened.kind === "file" && opened.fd !== undefined) {
         try {
           const stat = fstatSync(opened.fd);
-          const hashed = hashFd(opened.fd);
+          const hashed = yield* hashFd(opened.fd);
           result.push({
             path: encoded(path),
             kind: "file",
@@ -321,13 +375,14 @@ function manifestFromFd(rootFd: number, exclusions: Buffer[] = []): ManifestEntr
           target: encoded(opened.target ?? Buffer.alloc(0)),
         });
       }
+      yield;
     }
-  };
-  walk(rootFd, Buffer.alloc(0));
+  }
+  yield* walk(rootFd, Buffer.alloc(0));
   return result.sort((left, right) => Buffer.compare(decoded(left.path), decoded(right.path)));
 }
 
-export function makeManifest(root: string, runtime?: string): ManifestEntry[] {
+function* manifestWork(root: string, runtime?: string): Work<ManifestEntry[]> {
   const fd = openRoot(root);
   try {
     if (runtime) {
@@ -343,87 +398,160 @@ export function makeManifest(root: string, runtime?: string): ManifestEntry[] {
     const exclusions = runtime
       ? [Buffer.from(".git"), Buffer.from(relative(root, runtime).split(sep).join("/"))]
       : [];
-    return manifestFromFd(fd, exclusions);
+    return yield* manifestFromFd(fd, exclusions);
   } finally {
     closeSync(fd);
   }
 }
 
-function copyBytes(sourceFd: number, targetFd: number): void {
+export function makeManifest(root: string, runtime?: string): ManifestEntry[] {
+  return drain(manifestWork(root, runtime));
+}
+
+/** `durable` is false only for copies nothing refers to until the transaction pointer exists. */
+function* copyBytes(sourceFd: number, targetFd: number, durable: boolean): Work {
   const buffer = Buffer.allocUnsafe(1024 * 1024);
   for (;;) {
     const size = readSync(sourceFd, buffer, 0, buffer.length, null);
     if (!size) break;
     let offset = 0;
     while (offset < size) offset += writeSync(targetFd, buffer, offset, size - offset);
+    yield;
   }
-  fsyncSync(targetFd);
+  if (durable) fsyncSync(targetFd);
 }
 
-function copyEntriesFromFds(sourceFd: number, targetFd: number, entries: ManifestEntry[]): void {
-  const directories: Array<{ fd: number; mode: number }> = [];
+function changedWhileCopied(path: string): RalphError {
+  return new RalphError(`live checkout changed while it was being copied: ${path}`, EXIT.scope);
+}
+
+function* copyFileEntry(
+  sourceFd: number,
+  targetParentFd: number,
+  targetName: Buffer,
+  entry: ManifestEntry,
+  durable: boolean,
+): Work {
+  const path = decoded(entry.path);
+  let input: number;
   try {
-    for (const entry of entries) {
-      const path = decoded(entry.path);
-      const target = openParent(targetFd, path, true);
-      try {
-        if (entry.kind === "dir") {
-          try {
-            mkdirAt(target.fd, target.name, 0o700);
-          } catch (error) {
-            if (code(error) !== "EEXIST") throw error;
-          }
-          const fd = openDirectoryAt(target.fd, target.name);
-          directories.push({ fd, mode: entry.mode });
-        } else if (entry.kind === "symlink") {
-          symlinkAt(Buffer.from(entry.target ?? "", "base64url"), target.fd, target.name);
-        } else {
-          const source = openParent(sourceFd, path);
-          try {
-            const input = openFileAt(source.fd, source.name, "read");
-            const output = openFileAt(target.fd, target.name, "create");
-            try {
-              copyBytes(input, output);
-              fchmodSync(output, entry.mode);
-            } finally {
-              closeSync(input);
-              closeSync(output);
-            }
-          } finally {
-            closeSync(source.fd);
-          }
-        }
-      } finally {
-        closeSync(target.fd);
-      }
-    }
-    for (const item of directories.reverse()) {
-      try {
-        fchmodSync(item.fd, item.mode);
-      } finally {
-        closeSync(item.fd);
-      }
+    const source = openParent(sourceFd, path);
+    try {
+      input = openFileAt(source.fd, source.name, "read");
+    } finally {
+      closeSync(source.fd);
     }
   } catch (error) {
-    for (const item of directories) {
-      try {
-        closeSync(item.fd);
-      } catch {
-        /* already closed */
-      }
-    }
+    if (code(error) === "ENOENT") throw changedWhileCopied(path.toString());
     throw error;
+  }
+  try {
+    const output = openFileAt(targetParentFd, targetName, "create");
+    try {
+      yield* copyBytes(input, output, durable);
+      fchmodSync(output, entry.mode);
+    } finally {
+      closeSync(output);
+    }
+  } finally {
+    closeSync(input);
   }
 }
 
-function copyEntries(sourceRoot: string, targetRoot: string, entries: ManifestEntry[]): void {
+function* copyEntriesFromFds(
+  sourceFd: number,
+  targetFd: number,
+  entries: ManifestEntry[],
+  durable: boolean,
+): Work {
+  const directories: ManifestEntry[] = [];
+  for (const entry of entries) {
+    const target = openParent(targetFd, decoded(entry.path), true);
+    try {
+      if (entry.kind === "dir") {
+        try {
+          mkdirAt(target.fd, target.name, 0o700);
+        } catch (error) {
+          if (code(error) !== "EEXIST") throw error;
+        }
+        directories.push(entry);
+      } else if (entry.kind === "symlink")
+        symlinkAt(Buffer.from(entry.target ?? "", "base64url"), target.fd, target.name);
+      else yield* copyFileEntry(sourceFd, target.fd, target.name, entry, durable);
+    } finally {
+      closeSync(target.fd);
+    }
+    yield;
+  }
+  // Modes come last and deepest first: one descriptor at a time, and no parent is read-only too early.
+  for (const entry of directories.reverse()) {
+    const parent = openParent(targetFd, decoded(entry.path));
+    try {
+      const fd = openDirectoryAt(parent.fd, parent.name);
+      try {
+        fchmodSync(fd, entry.mode);
+      } finally {
+        closeSync(fd);
+      }
+    } finally {
+      closeSync(parent.fd);
+    }
+    yield;
+  }
+}
+
+/** Copies for the mirror and the baseline store, which are not yet referred to by any pointer. */
+function* copyWork(sourceRoot: string, targetRoot: string, entries: ManifestEntry[]): Work {
   const sourceFd = openRoot(sourceRoot);
   const targetFd = openRoot(targetRoot);
   try {
-    copyEntriesFromFds(sourceFd, targetFd, entries);
+    yield* copyEntriesFromFds(sourceFd, targetFd, entries, false);
   } finally {
     closeSync(sourceFd);
     closeSync(targetFd);
+  }
+}
+
+/** Replaces one file in the baseline store with its current live content, by rename. */
+function* recopyFile(root: string, store: string, entry: ManifestEntry): Work {
+  const sourceFd = openRoot(root);
+  const storeFd = openRoot(store);
+  try {
+    const parent = openParent(storeFd, decoded(entry.path));
+    try {
+      const mode = fstatSync(parent.fd).mode & FILE_MODE;
+      fchmodSync(parent.fd, 0o700);
+      const temporary = Buffer.from(`.ralph-${randomUUID()}-copy`);
+      yield* copyFileEntry(sourceFd, parent.fd, temporary, entry, false);
+      renameAt(parent.fd, temporary, parent.fd, parent.name, false);
+      fchmodSync(parent.fd, mode);
+    } finally {
+      closeSync(parent.fd);
+    }
+  } finally {
+    closeSync(sourceFd);
+    closeSync(storeFd);
+  }
+}
+
+/**
+ * Copies the live tree into the baseline store until the store matches the manifest, so no journal
+ * ever refers to a store that fails its own check. Updates `baseline` for files copied again.
+ */
+function* snapshotBaseline(root: string, store: string, baseline: ManifestEntry[]): Work {
+  yield* copyWork(root, store, baseline);
+  for (let retry = 0; ; retry++) {
+    const stale = changed(baseline, yield* manifestWork(store));
+    if (!stale.length) return;
+    if (retry === SNAPSHOT_RETRIES)
+      throw changedWhileCopied(stale.map((key) => decoded(key).toString()).join(", "));
+    for (const key of stale) {
+      const [fresh] = manifestAt(root, key);
+      const index = baseline.findIndex((entry) => entry.path === key);
+      if (index < 0 || fresh?.kind !== "file") throw changedWhileCopied(decoded(key).toString());
+      baseline[index] = fresh;
+      yield* recopyFile(root, store, fresh);
+    }
   }
 }
 
@@ -471,6 +599,7 @@ function assertBound(
   paths: RuntimePaths,
   journalPath: string,
   tolerateMissingMirror = false,
+  tolerateDamagedBaseline = false,
 ): TransactionJournal {
   const meta = metadataRoot();
   const expectedTransactions = join(meta, "transactions");
@@ -499,7 +628,10 @@ function assertBound(
     !basename(provider).startsWith("ralph-fs-provider-") ||
     !isWithin(temporary, provider)
   )
-    throw new RalphError("transaction mirror has an unexpected location", EXIT.scope);
+    throw new RalphError(
+      `transaction mirror has an unexpected location: ${journal.mirror} is not a Ralph workspace below the current temp directory ${temporary}; run with the TMPDIR that was set when the transaction was created`,
+      EXIT.scope,
+    );
   if (journal.quarantine_root !== join(journal.runtime, ".fixing-quarantine", journal.id))
     throw new RalphError("transaction quarantine has an unexpected location", EXIT.scope);
   validateManifest(journal.baseline, "baseline");
@@ -522,16 +654,41 @@ function assertBound(
     }
     if (!equal(actual, expected)) throw new RalphError(`${label} identity changed`, EXIT.scope);
   }
-  if (!equal(makeManifest(journal.baseline_store), journal.baseline))
-    throw new RalphError("transaction baseline store does not match its manifest", EXIT.scope);
+  if (!tolerateDamagedBaseline && !baselineIntact(journal))
+    throw new RalphError(
+      `transaction baseline store does not match its manifest: ${journal.baseline_store}; inspect it and ${journalPath}, then run --discard-transaction ${journal.id} --force`,
+      EXIT.scope,
+    );
   return journal;
+}
+
+function baselineIntact(journal: TransactionJournal): boolean {
+  return equal(makeManifest(journal.baseline_store), journal.baseline);
+}
+
+/** For a forced discard, which goes on whatever is wrong with the stored copy. */
+function baselineReadable(journal: TransactionJournal): boolean {
+  try {
+    return baselineIntact(journal);
+  } catch {
+    return false;
+  }
+}
+
+/** The provider's workspace without the paths that are left out of the promotion. */
+function mirrorManifest(journal: TransactionJournal): ManifestEntry[] {
+  const dropped = new Set(journal.dropped);
+  return makeManifest(journal.mirror).filter((entry) => !dropped.has(entry.path));
 }
 
 function writeJournal(path: string, journal: TransactionJournal): void {
   atomicJson(path, journal);
 }
 
-export function beginTransaction(paths: RuntimePaths): { journalPath: string; workspace: string } {
+export async function beginTransaction(
+  paths: RuntimePaths,
+  signal?: AbortSignal,
+): Promise<{ journalPath: string; workspace: string }> {
   const meta = metadataRoot();
   const pointer = pointerPath(paths);
   if (statOptional(pointer)) throw new RalphError("transaction pointer already exists", EXIT.scope);
@@ -549,9 +706,10 @@ export function beginTransaction(paths: RuntimePaths): { journalPath: string; wo
     mkdirSync(mirror, { mode: 0o700 });
     mkdirSync(baselineStore, { mode: 0o700 });
     const runtime = realpathSync.native(paths.stateDir);
-    const baseline = makeManifest(paths.repoRoot, runtime);
-    copyEntries(paths.repoRoot, baselineStore, baseline);
-    copyEntries(paths.repoRoot, mirror, baseline);
+    const baseline = await drainYielding(manifestWork(paths.repoRoot, runtime), signal);
+    await drainYielding(snapshotBaseline(paths.repoRoot, baselineStore, baseline), signal);
+    // The mirror comes from the store: an edit made during the copy must not look like provider work.
+    await drainYielding(copyWork(baselineStore, mirror, baseline), signal);
     const id = randomUUID();
     const journal: TransactionJournal = {
       format: FORMAT,
@@ -589,8 +747,12 @@ export function beginTransaction(paths: RuntimePaths): { journalPath: string; wo
     return { journalPath, workspace: mirror };
   } catch (error) {
     // Only the directories this call created; either may be unset if mkdtemp itself failed.
-    if (transactionDir) rmSync(transactionDir, { recursive: true, force: true });
-    if (providerDir) rmSync(providerDir, { recursive: true, force: true });
+    for (const directory of [transactionDir, providerDir]) {
+      if (!directory) continue;
+      // A copied read-only directory would otherwise keep its content.
+      makeDirectoriesWritable(directory);
+      rmSync(directory, { recursive: true, force: true });
+    }
     throw error;
   }
 }
@@ -659,64 +821,194 @@ function entryRoots(journal: TransactionJournal): string[] {
   return collapseRoots([...new Set(widened)]);
 }
 
-export function transactionDiff(paths: RuntimePaths, journalPath: string): string[] {
-  const journal = assertBound(paths, journalPath);
-  const current = makeManifest(journal.mirror);
-  const before = maps(journal.baseline);
-  const after = maps(current);
-  const all = changed(journal.baseline, current);
+/** Changed paths; a directory is left out only when it was added or removed with its content. */
+function visibleChanges(before: ManifestEntry[], after: ManifestEntry[]): string[] {
+  const left = maps(before);
+  const right = maps(after);
+  const all = changed(before, after);
   return all
     .filter((key) => {
-      const item = before.get(key) ?? after.get(key);
-      if (item?.kind !== "dir") return true;
+      const previous = left.get(key);
+      const next = right.get(key);
+      if (previous && next) return true;
+      if ((previous ?? next)?.kind !== "dir") return true;
       return !all.some((other) => other !== key && under(decoded(other), decoded(key)));
     })
     .map((key) => decoded(key).toString());
 }
 
-/** Rejects a symlink whose target is absolute or resolves outside the repository root. */
-function assertContainedSymlink(entry: ManifestEntry): void {
-  const path = decoded(entry.path);
-  const target = Buffer.from(entry.target ?? "", "base64url");
-  const parts = path.toString("binary").split("/").slice(0, -1);
-  let escapes = target[0] === 47;
-  for (const part of target.toString("binary").split("/")) {
-    if (escapes) break;
-    if (part === "" || part === ".") continue;
-    if (part === "..") escapes = parts.pop() === undefined;
-    else parts.push(part);
-  }
-  if (escapes)
-    throw new RalphError(
-      `promoted symlink target is absolute or escapes the repository: ${path.toString()}`,
-      EXIT.scope,
-    );
+export function transactionDiff(paths: RuntimePaths, journalPath: string): string[] {
+  const journal = assertBound(paths, journalPath);
+  return visibleChanges(journal.baseline, mirrorManifest(journal));
 }
 
-export function prepareTransaction(paths: RuntimePaths, journalPath: string): void {
+/**
+ * Leaves new paths out of the promotion when `droppable` selects them, and returns the topmost
+ * ones. Directories are offered with a trailing slash. A new directory goes with them only if
+ * nothing below it stays. Nothing is deleted.
+ */
+export function dropNewPaths(
+  paths: RuntimePaths,
+  journalPath: string,
+  droppable: (candidates: string[]) => ReadonlySet<string>,
+): string[] {
   const journal = assertBound(paths, journalPath);
   if (journal.state !== "mirrored")
     throw new RalphError("transaction is not ready for preparation", EXIT.scope);
-  journal.prepared = makeManifest(journal.mirror);
+  const baseline = maps(journal.baseline);
+  const added = makeManifest(journal.mirror).filter((entry) => !baseline.has(entry.path));
+  const plain = (entry: ManifestEntry): string => decoded(entry.path).toString();
+  const name = (entry: ManifestEntry): string =>
+    `${plain(entry)}${entry.kind === "dir" ? "/" : ""}`;
+  // A name that is not valid UTF-8 cannot be matched reliably, so it stays a change.
+  const readable = added.filter((entry) => encoded(Buffer.from(plain(entry))) === entry.path);
+  const chosen = droppable(readable.map(name));
+  const dropped = new Set(
+    readable.filter((entry) => entry.kind !== "dir" && chosen.has(name(entry))).map((e) => e.path),
+  );
+  // Manifests list parents first, so the reverse order settles children before their parent.
+  const kept = new Set<string>();
+  const emptied = new Set<string>();
+  for (const entry of [...added].reverse()) {
+    const parent = parentKey(entry.path);
+    const goes =
+      entry.kind === "dir"
+        ? !kept.has(entry.path) && (emptied.has(entry.path) || chosen.has(name(entry)))
+        : dropped.has(entry.path);
+    if (goes) dropped.add(entry.path);
+    if (parent) (goes ? emptied : kept).add(parent);
+  }
+  if (!dropped.size) return [];
+  journal.dropped = [...dropped];
+  writeJournal(journalPath, journal);
+  return [...dropped]
+    .filter((key) => !dropped.has(parentKey(key) ?? ""))
+    .map((key) => decoded(key).toString())
+    .sort();
+}
+
+function foldCase(path: string): string {
+  return path.replace(/[A-Z]+/gu, (run) => run.toLowerCase());
+}
+/** Lookup key for a path of raw bytes as the filesystem would match it. */
+function lookup(path: string): string {
+  if (process.platform !== "darwin") return path;
+  // APFS ignores case and Unicode composition, for accented letters as well.
+  return Buffer.from(path, "binary").toString("utf8").normalize("NFD").toLowerCase();
+}
+function symlinkTargets(entries: ManifestEntry[]): Map<string, string> {
+  return new Map(
+    entries
+      .filter((entry) => entry.kind === "symlink")
+      .map((entry) => [
+        lookup(decoded(entry.path).toString("binary")),
+        Buffer.from(entry.target ?? "", "base64url").toString("binary"),
+      ]),
+  );
+}
+
+/** Follows the manifest's own links, so a chain that leaves the repository is found. */
+function symlinkEscapes(entry: ManifestEntry, links: Map<string, string>): boolean {
+  const target = Buffer.from(entry.target ?? "", "base64url").toString("binary");
+  if (target.startsWith("/")) return true;
+  const parts = decoded(entry.path).toString("binary").split("/").slice(0, -1);
+  const queue = target.split("/");
+  let hops = 0;
+  for (let part = queue.shift(); part !== undefined; part = queue.shift()) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      if (parts.pop() === undefined) return true;
+      continue;
+    }
+    parts.push(part);
+    const next = links.get(lookup(parts.join("/")));
+    if (next === undefined) continue;
+    if (++hops > SYMLINK_HOPS || next.startsWith("/")) return true;
+    parts.pop();
+    queue.unshift(...next.split("/"));
+  }
+  return false;
+}
+
+/** Rejects a promotion that adds, or redirects, a symlink to a place outside the repository. */
+function assertContainedSymlinks(journal: TransactionJournal): void {
+  const before = symlinkTargets(journal.baseline);
+  const after = symlinkTargets(journal.prepared ?? []);
+  const touched = new Set(journal.changed);
+  for (const entry of journal.prepared ?? []) {
+    if (entry.kind !== "symlink" || !symlinkEscapes(entry, after)) continue;
+    // An untouched link that already pointed outside is the repository's own business.
+    if (!touched.has(entry.path) && symlinkEscapes(entry, before)) continue;
+    throw new RalphError(
+      `promoted symlink target is absolute or escapes the repository: ${decoded(entry.path).toString()}`,
+      EXIT.scope,
+    );
+  }
+}
+
+/** On a case-insensitive filesystem the new name still resolves to the old entry. */
+function assertNoCaseOnlyRename(journal: TransactionJournal): void {
+  const before = maps(journal.baseline);
+  const after = maps(journal.prepared ?? []);
+  const removed = new Map(
+    journal.changed
+      .filter((key) => !after.has(key))
+      .map((key) => [foldCase(decoded(key).toString()), decoded(key).toString()]),
+  );
+  for (const key of journal.changed) {
+    const added = decoded(key).toString();
+    const previous = before.has(key) ? undefined : removed.get(foldCase(added));
+    if (previous !== undefined && manifestAt(journal.root, key).length)
+      throw new RalphError(
+        `case-only rename is not supported on this filesystem: ${previous} -> ${added}`,
+        EXIT.scope,
+      );
+  }
+}
+
+/**
+ * Freezes the workspace as the state to promote and returns its changed paths. `expected` maps
+ * paths Ralph wrote itself to the SHA-256 they must still have.
+ */
+export function prepareTransaction(
+  paths: RuntimePaths,
+  journalPath: string,
+  expected: ReadonlyMap<string, string> = new Map(),
+): string[] {
+  const journal = assertBound(paths, journalPath);
+  if (journal.state !== "mirrored")
+    throw new RalphError("transaction is not ready for preparation", EXIT.scope);
+  journal.prepared = mirrorManifest(journal);
   journal.changed = changed(journal.baseline, journal.prepared);
   const prepared = maps(journal.prepared);
-  for (const key of journal.changed) {
-    const entry = prepared.get(key);
-    if (entry?.kind === "symlink") assertContainedSymlink(entry);
+  for (const [path, digest] of expected) {
+    const entry = prepared.get(encoded(Buffer.from(path)));
+    if (entry?.kind !== "file" || entry.sha256 !== digest)
+      throw new RalphError(`provider workspace changed after it was checked: ${path}`, EXIT.scope);
   }
+  assertContainedSymlinks(journal);
+  assertNoCaseOnlyRename(journal);
   journal.state = "prepared";
   writeJournal(journalPath, journal);
+  return visibleChanges(journal.baseline, journal.prepared);
 }
 
 function manifestAt(root: string, path: string): ManifestEntry[] {
   const full = decoded(path);
   const fd = openRoot(root);
   try {
-    const parent = openParent(fd, full);
+    let parent: { fd: number; name: Buffer };
+    try {
+      parent = openParent(fd, full);
+    } catch (error) {
+      // A moved or replaced parent means the entry is not there.
+      if (MISSING_PARENT.includes(code(error) ?? "")) return [];
+      throw error;
+    }
     try {
       let opened: EntryKind;
       try {
-        opened = openKind(parent.fd, parent.name);
+        opened = openKind(parent.fd, parent.name, full.toString());
       } catch (error) {
         if (code(error) === "ENOENT") return [];
         throw error;
@@ -727,7 +1019,7 @@ function manifestAt(root: string, path: string): ManifestEntry[] {
           const base: ManifestEntry = { path, kind: "dir", mode: stat.mode & FILE_MODE };
           return [
             base,
-            ...manifestFromFd(opened.fd).map((item) => ({
+            ...drain(manifestFromFd(opened.fd)).map((item) => ({
               ...item,
               path: encoded(Buffer.concat([full, Buffer.from("/"), decoded(item.path)])),
             })),
@@ -739,7 +1031,7 @@ function manifestAt(root: string, path: string): ManifestEntry[] {
       if (opened.kind === "file" && opened.fd !== undefined) {
         try {
           const stat = fstatSync(opened.fd);
-          return [{ path, kind: "file", mode: stat.mode & FILE_MODE, ...hashFd(opened.fd) }];
+          return [{ path, kind: "file", mode: stat.mode & FILE_MODE, ...drain(hashFd(opened.fd)) }];
         } finally {
           closeSync(opened.fd);
         }
@@ -759,7 +1051,7 @@ export function verifyTransaction(paths: RuntimePaths, journalPath: string): str
   const journal = assertBound(paths, journalPath);
   if (journal.state !== "prepared" || !journal.prepared)
     throw new RalphError("transaction has not been prepared", EXIT.scope);
-  if (!equal(makeManifest(journal.mirror), journal.prepared))
+  if (!equal(mirrorManifest(journal), journal.prepared))
     throw new RalphError("transaction workspace changed after preparation", EXIT.scope);
   return entryRoots(journal)
     .filter((key) => !equal(manifestAt(journal.root, key), subtree(journal.baseline, key)))
@@ -791,7 +1083,7 @@ function copySubtreeToFd(
         try {
           const sourceDirFd = openDirectoryAt(mirrorParent.fd, mirrorParent.name);
           try {
-            copyEntriesFromFds(sourceDirFd, stageFd, descendants);
+            drain(copyEntriesFromFds(sourceDirFd, stageFd, descendants, true));
           } finally {
             closeSync(sourceDirFd);
           }
@@ -813,7 +1105,7 @@ function copySubtreeToFd(
         const input = openFileAt(source.fd, source.name, "read");
         const output = openFileAt(targetFd, Buffer.from(stagingName), "create");
         try {
-          copyBytes(input, output);
+          drain(copyBytes(input, output, true));
           fchmodSync(output, rootEntry.mode);
         } finally {
           closeSync(input);
@@ -925,6 +1217,17 @@ function promoteOne(journalPath: string, journal: TransactionJournal, key: strin
         fsyncSync(storageFd);
       }
       persistOperation(journalPath, journal, operation);
+      const storedRoot = directoryRoot ? journal.root : journal.quarantine_root;
+      const storedKey = (name: string): string =>
+        directoryRoot ? siblingKey(key, name) : encoded(Buffer.from(name));
+      if (operation.staging) {
+        const staged = storedKey(operation.staging);
+        if (!equal(manifestAt(storedRoot, staged), remapSubtree(after, key, staged)))
+          throw new RalphError(
+            `provider workspace changed while it was being staged: ${decoded(key).toString()}`,
+            EXIT.scope,
+          );
+      }
       if (before.length) {
         operation.quarantine = directoryRoot ? `.ralph-${token}-baseline` : `${token}-baseline`;
         operation.state = "quarantining";
@@ -943,11 +1246,8 @@ function promoteOne(journalPath: string, journal: TransactionJournal, key: strin
         }
         operation.state = "quarantined";
         persistOperation(journalPath, journal, operation);
-        const backupRoot = directoryRoot ? journal.root : journal.quarantine_root;
-        const backupKey = directoryRoot
-          ? siblingKey(key, operation.quarantine)
-          : encoded(Buffer.from(operation.quarantine));
-        if (!equal(manifestAt(backupRoot, backupKey), remapSubtree(before, key, backupKey))) {
+        const backupKey = storedKey(operation.quarantine);
+        if (!equal(manifestAt(storedRoot, backupKey), remapSubtree(before, key, backupKey))) {
           try {
             renameAt(storageFd, Buffer.from(operation.quarantine), live.fd, live.name, true);
             fsyncSync(live.fd);
@@ -1007,7 +1307,13 @@ function cleanup(paths: RuntimePaths, journalPath: string, journal: TransactionJ
   try {
     for (const operation of journal.evidence) {
       if (operation.placement !== "sibling") continue;
-      const parent = openParent(rootFd, decoded(operation.path), false);
+      let parent: { fd: number; name: Buffer };
+      try {
+        parent = openParent(rootFd, decoded(operation.path), false);
+      } catch (error) {
+        if (MISSING_PARENT.includes(code(error) ?? "")) continue;
+        throw error;
+      }
       try {
         if (operation.parent_identity && !equal(identity(parent.fd), operation.parent_identity))
           throw new RalphError("transaction operation parent identity changed", EXIT.scope);
@@ -1062,20 +1368,57 @@ function makeDirectoriesWritable(root: string): void {
   }
 }
 
+/** Flushes the baseline store, which is written without a flush per file. */
+function syncStore(root: string): void {
+  const walk = (directoryFd: number): void => {
+    for (const name of readDirectory(directoryFd)) {
+      const { fd, kind } = openKind(directoryFd, name);
+      if (fd === undefined) continue;
+      try {
+        if (kind === "dir") walk(fd);
+        else fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+    }
+    fsyncSync(directoryFd);
+  };
+  const rootFd = openRoot(root);
+  try {
+    walk(rootFd);
+  } finally {
+    closeSync(rootFd);
+  }
+}
+
 export function promoteTransaction(paths: RuntimePaths, journalPath: string): void {
   const journal = assertBound(paths, journalPath);
   const drift = verifyTransaction(paths, journalPath);
   if (drift.length)
     throw new RalphError(`live checkout drifted at: ${drift.join(", ")}`, EXIT.scope);
+  // From here on recovery depends on the store, also after a power loss.
+  syncStore(journal.baseline_store);
   journal.state = "applying";
   writeJournal(journalPath, journal);
-  for (const key of entryRoots(journal).sort((a, b) => depth(a) - depth(b) || a.localeCompare(b)))
+  // prd.json goes last, so a story is never marked passed before its change is live.
+  const prd = Buffer.from(relative(journal.root, paths.prdFile).split(sep).join("/"));
+  const holdsPrd = (key: string): number => Number(under(prd, decoded(key)));
+  for (const key of entryRoots(journal).sort(
+    (a, b) => holdsPrd(a) - holdsPrd(b) || depth(a) - depth(b) || a.localeCompare(b),
+  ))
     promoteOne(journalPath, journal, key);
   journal.state = "committed";
   journal.active = null;
   journal.active_started = false;
   writeJournal(journalPath, journal);
-  cleanup(paths, journalPath, journal);
+  try {
+    cleanup(paths, journalPath, journal);
+  } catch (error) {
+    // The story is live; reporting it as failed would record the opposite.
+    process.stderr.write(
+      `[ralph][WARN] fixing transaction ${journal.id} was committed, but its temporary files could not be removed: ${errorMessage(error)}; the next fixing story or run tries again. To look at them, see ${dirname(journalPath)} and ${journal.mirror}\n`,
+    );
+  }
 }
 
 function restoreOperation(
@@ -1087,7 +1430,15 @@ function restoreOperation(
   const rootFd = openRoot(journal.root);
   const quarantineFd = openRoot(journal.quarantine_root);
   try {
-    const live = openParent(rootFd, decoded(operation.path), true);
+    let live: { fd: number; name: Buffer };
+    try {
+      live = openParent(rootFd, decoded(operation.path));
+    } catch (error) {
+      if (!MISSING_PARENT.includes(code(error) ?? "")) throw error;
+      operation.state = "conflict";
+      persistOperation(journalPath, journal, operation);
+      return false;
+    }
     try {
       if (operation.parent_identity && !equal(identity(live.fd), operation.parent_identity)) {
         operation.state = "conflict";
@@ -1117,12 +1468,15 @@ function restoreOperation(
         writeJournal(journalPath, journal);
         return true;
       }
+      const untouched = !backupExists && !operation.recovery && current.length > 0;
+      const interrupted = ["quarantining", "conflict"].includes(operation.state);
+      // The original is gone from where this operation put it, so the live entry must stay.
+      if (untouched && operation.before.length && !interrupted) return false;
+      // An entry that existed before counts as untouched even if someone made the same change.
       if (
-        ["quarantining", "conflict"].includes(operation.state) &&
-        !backupExists &&
-        !operation.recovery &&
-        current.length &&
-        !equal(current, operation.after)
+        untouched &&
+        interrupted &&
+        (operation.before.length || !equal(current, operation.after))
       ) {
         // No quarantine entry exists, so this operation never moved live data; the live change is not ours to restore.
         operation.state = "recovered";
@@ -1250,10 +1604,39 @@ export function clearContainmentSentinel(paths: RuntimePaths): boolean {
   return true;
 }
 
+/** The containment sentinel, when one is blocking recovery. */
+export function containmentSentinelPath(paths: RuntimePaths): string | undefined {
+  const path = containmentSentinel(paths);
+  return statOptional(path) ? path : undefined;
+}
+
+/** Records the running provider's process group in the journal, or clears it once it has exited. */
+export function recordProvider(journalPath: string, pgid: number | null): void {
+  const journal = readPrivateJson<TransactionJournal>(journalPath, "transaction journal");
+  if (pgid === null) delete journal.provider;
+  else {
+    const started = processStart(pgid);
+    journal.provider = { pgid, ...(started === undefined ? {} : { started }) };
+  }
+  writeJournal(journalPath, journal);
+}
+
+function providerRunning(provider: NonNullable<TransactionJournal["provider"]>): boolean {
+  try {
+    process.kill(-provider.pgid, 0);
+  } catch (error) {
+    if (code(error) === "ESRCH") return false;
+  }
+  // Linux start times move with the clock, so there an existing group always counts as running.
+  if (process.platform === "linux") return true;
+  // A group whose leader started at another time reuses the number; it is not the provider.
+  return !recycledPid(provider, processStart(provider.pgid));
+}
+
 export function recoverTransaction(paths: RuntimePaths): void {
   if (statOptional(containmentSentinel(paths)))
     throw new RalphError(
-      `Fixing transaction stopped with uncertain provider containment (${containmentSentinel(paths)}); confirm the provider process group has exited, then run --discard-transaction <journal-id>`,
+      `Fixing transaction stopped with uncertain provider containment (${containmentSentinel(paths)}); confirm the provider process group has exited, then run --discard-transaction <journal-id> --force (any id when --doctor lists no pending transaction)`,
       EXIT.scope,
     );
   recoverPending(paths);
@@ -1275,6 +1658,11 @@ function recoverPending(paths: RuntimePaths): void {
       `Fixing transaction ${journal.id} stopped with uncertain provider containment; confirm the provider process group has exited, inspect ${data.journal} and ${journal.mirror}, then run --discard-transaction ${journal.id}`,
       EXIT.scope,
     );
+  if (journal.provider && providerRunning(journal.provider))
+    throw new RalphError(
+      `Fixing transaction ${journal.id} has uncertain provider containment: process group ${journal.provider.pgid} from an interrupted run is still running; confirm the provider process group has exited, then run Ralph again, or run --discard-transaction ${journal.id}`,
+      EXIT.scope,
+    );
   if (["applying", "recovering", "conflicted"].includes(journal.state)) {
     journal.state = "recovering";
     writeJournal(data.journal, journal);
@@ -1285,8 +1673,11 @@ function recoverPending(paths: RuntimePaths): void {
     if (!okay) {
       journal.state = "conflicted";
       writeJournal(data.journal, journal);
+      const conflicts = journal.evidence
+        .filter((operation) => operation.state === "conflict")
+        .map((operation) => displayPath(journal.root, decoded(operation.path)));
       throw new RalphError(
-        "Could not recover interrupted fixing transaction due concurrent live changes",
+        `Could not recover interrupted fixing transaction ${journal.id} due concurrent live changes at: ${conflicts.join(", ")}; inspect those paths and ${data.journal}, then run --discard-transaction ${journal.id} --force`,
         EXIT.scope,
       );
     }
@@ -1335,12 +1726,16 @@ function livePromotionPaths(journal: TransactionJournal): string[] {
       try {
         parent = openParent(rootFd, decoded(operation.path), false);
       } catch (error) {
-        if (code(error) === "ENOENT") continue;
-        throw error;
+        if (!MISSING_PARENT.includes(code(error) ?? "")) throw error;
+        result.push(displayPath(journal.root, decoded(operation.path)));
+        continue;
       }
       try {
-        if (operation.parent_identity && !equal(identity(parent.fd), operation.parent_identity))
-          throw new RalphError("transaction operation parent identity changed", EXIT.scope);
+        // This only lists paths: in a replaced folder the backups cannot be looked up any more.
+        if (operation.parent_identity && !equal(identity(parent.fd), operation.parent_identity)) {
+          result.push(displayPath(journal.root, decoded(operation.path)));
+          continue;
+        }
         for (const name of [operation.staging, operation.quarantine, operation.recovery])
           if (name && entryExistsAt(parent.fd, name))
             result.push(displayPath(journal.root, decoded(siblingKey(operation.path, name))));
@@ -1445,7 +1840,7 @@ export function retainTransaction(
   skipped: string[];
   promotion: "none" | "completed" | "partial";
 } {
-  const journal = assertBound(paths, journalPath, true);
+  const journal = assertBound(paths, journalPath, true, force);
   if (!UNPROMOTED_STATES.includes(journal.state) && !force)
     throw new RalphError(
       `transaction ${journal.id} is in state ${journal.state} and may have modified live files; let recovery run, or re-run --discard-transaction ${journal.id} --force to retire it without restoring live files`,
@@ -1474,6 +1869,10 @@ export function retainTransaction(
   }
   const destination = join(journal.runtime, "discarded", name);
   const skipped: string[] = [];
+  if (force && !baselineReadable(journal))
+    skipped.push(
+      "baseline: damaged, so original files can only be restored by hand from the kept evidence",
+    );
   const move = (label: string, run: () => Relocation, required = false): void => {
     try {
       const result = run();
@@ -1531,11 +1930,12 @@ export function retainTransaction(
 /** Describes the pending transaction, if any, and the paths that retain its recovery evidence. */
 export function pendingTransaction(
   paths: RuntimePaths,
+  force = false,
 ): { journalPath: string; id: string; state: string; evidence: string[] } | undefined {
   const pointer = readPointer(paths);
   if (!pointer || !statOptional(pointer.data.journal)) return undefined;
   const { data } = pointer;
-  const journal = assertBound(paths, data.journal, true);
+  const journal = assertBound(paths, data.journal, true, force);
   const evidence = [data.journal, journal.mirror, journal.quarantine_root];
   for (const operation of journal.evidence)
     for (const name of [operation.staging, operation.quarantine, operation.recovery])

@@ -17,6 +17,7 @@ sandbox:
 capabilities:
   - trace-validate
   - trace-summarize
+# Declared for the manifest contract; RAE does not enforce these limits.
 limits:
   timeout_ms: 30000
   max_output_kb: 512

@@ -1,4 +1,4 @@
-/* Element defaults, controls and shared primitives built on tokens.css. */
+/* Element defaults, form controls and buttons built on tokens.css. */
 
 *,
 *::before,
@@ -9,67 +9,41 @@
 html {
   min-width: 320px;
   background: var(--bg);
+  color: var(--ink);
   font-family: var(--sans);
-  font-size: 100%;
   line-height: 1.5;
-  font-synthesis: none;
-  text-rendering: optimizeLegibility;
-  -webkit-font-smoothing: antialiased;
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
 }
 
 body {
-  min-height: 100vh;
-  margin: 0;
-  color: var(--ink);
-  background: var(--bg);
-  font-size: var(--t-sm);
-}
-
-h1,
-h2,
-h3,
-h4,
-p,
-dl,
-dd,
-ol,
-ul,
-figure {
   margin: 0;
 }
 
-h1,
-h2,
-h3,
-h4 {
-  font-weight: 600;
+:is(h1, h2, h3, p, dl, dd, ol, ul, blockquote, fieldset) {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+:is(h1, h2, h3) {
+  font-size: var(--t-md);
+  font-weight: 700;
   line-height: 1.25;
 }
 
-ol,
-ul {
-  padding: 0;
+:is(ol, ul) {
   list-style: none;
 }
 
 a {
-  color: var(--trace);
+  color: var(--link);
   text-underline-offset: 0.2em;
-  text-decoration-thickness: 1px;
 }
 
-/* Recorded values: the mono face, slashed zero, tabular figures. */
-code,
-kbd,
-pre,
-.mono,
-td,
-dd {
+:is(code, kbd, pre, .mono) {
   font-family: var(--mono);
-  font-feature-settings: "zero" 1;
-  font-variant-numeric: tabular-nums;
+  font-size: 0.9375em;
 }
 
 pre {
@@ -78,56 +52,54 @@ pre {
   overflow-wrap: anywhere;
 }
 
+small,
+.note {
+  color: var(--ink-2);
+  font-size: var(--t-sm);
+}
+
 [hidden] {
   display: none !important;
 }
 
+kbd {
+  color: var(--ink-2);
+  font-family: var(--sans);
+}
+
 svg {
-  width: 1rem;
-  height: 1rem;
   flex: none;
+  width: 1.25rem;
+  height: 1.25rem;
   fill: none;
   stroke: currentColor;
-  stroke-linecap: square;
-  stroke-linejoin: miter;
-  stroke-width: 1.75;
+  stroke-width: 2;
 }
 
 ::selection {
-  background: var(--trace-wash);
-  color: var(--ink);
+  background: var(--link);
+  color: var(--bg);
 }
 
-/* Focus: one ring everywhere, drawn in the interaction colour. */
+/* Two rings keep focus visible on the page, on a filled button and on the hold colour. */
 :focus-visible {
-  outline: 2px solid var(--trace);
+  outline: 3px solid var(--link);
   outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--bg);
 }
 
 /* ---------- Form controls ---------- */
 
-button,
-input,
-textarea,
-select {
+:is(button, input, textarea, select) {
   margin: 0;
   color: inherit;
   font: inherit;
-  letter-spacing: inherit;
-}
-
-button {
-  padding: 0;
-  border: 0;
-  background: none;
-  cursor: pointer;
-  -webkit-tap-highlight-color: transparent;
 }
 
 label {
   display: block;
-  color: var(--ink-2);
-  font-size: var(--t-xs);
+  font-size: var(--t-sm);
+  font-weight: 600;
 }
 
 input:not([type="checkbox"]),
@@ -136,105 +108,69 @@ textarea {
   display: block;
   width: 100%;
   min-height: var(--control-h);
-  padding: 0.45rem 0.65rem;
-  border: 1px solid var(--line-strong);
+  margin-top: var(--s1);
+  padding: var(--s2) var(--s3);
+  border: 1px solid var(--edge);
   border-radius: var(--radius);
-  background: var(--surface);
+  background: var(--bg);
   color: var(--ink);
-  font-size: var(--t-sm);
-  transition: border-color var(--dur-fast) var(--ease);
+  font-weight: 400;
 }
 
 textarea {
-  min-height: 5.5rem;
   resize: vertical;
-  line-height: 1.55;
 }
 
 select {
-  appearance: none;
-  padding-right: 2rem;
-  background-image:
-    linear-gradient(45deg, transparent 50%, var(--ink-2) 50%),
-    linear-gradient(135deg, var(--ink-2) 50%, transparent 50%);
-  background-position:
-    calc(100% - 0.95rem) 52%,
-    calc(100% - 0.65rem) 52%;
-  background-size: 0.3rem 0.3rem;
-  background-repeat: no-repeat;
+  overflow: hidden;
   text-overflow: ellipsis;
 }
 
-input:hover:not(:disabled, :focus),
-select:hover:not(:disabled, :focus),
-textarea:hover:not(:disabled, :focus) {
-  border-color: var(--ink-2);
-}
-
-input:focus,
-select:focus,
-textarea:focus {
-  border-color: var(--trace);
-  outline: 1px solid var(--trace);
-  outline-offset: 0;
-}
-
 ::placeholder {
-  color: var(--mute);
+  color: var(--ink-2);
   opacity: 1;
 }
 
 input[type="checkbox"] {
-  width: 1rem;
-  height: 1rem;
+  flex: none;
+  width: 1.125rem;
+  height: 1.125rem;
   margin: 0;
-  accent-color: var(--trace);
+  accent-color: var(--ink);
 }
 
-input[type="number"] {
-  font-variant-numeric: tabular-nums;
+:is(input, select, textarea):disabled {
+  background: var(--sunk);
+  color: var(--ink-2);
 }
 
-button:disabled,
-input:disabled,
-select:disabled,
-textarea:disabled {
-  cursor: not-allowed;
-}
-
-input:disabled,
-select:disabled,
-textarea:disabled {
-  border-style: dashed;
-  color: var(--mute);
-  background: transparent;
-}
-
-/* Prose a person writes (task, rationale) stays in the interface face, at reading size. */
-.human,
-textarea.human {
-  font-family: var(--sans);
-  font-size: var(--t-md);
-  line-height: 1.5;
-  letter-spacing: 0;
-}
-
-/* Label-above-control groups. */
 .field {
-  display: grid;
-  gap: var(--s1);
   min-width: 0;
 }
 
 .field-pair {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--s3);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+  align-items: end;
+  gap: var(--s4);
 }
 
-.field-pair--action {
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: end;
+.field-help {
+  margin-top: var(--s1);
+  color: var(--ink-2);
+  font-size: var(--t-sm);
+}
+
+.field-error {
+  margin-top: var(--s3);
+  padding: var(--s2) var(--s3);
+  background: var(--fail);
+  color: var(--on-fail);
+  font-weight: 600;
+}
+
+.state-line {
+  color: var(--ink-2);
 }
 
 /* ---------- Buttons ---------- */
@@ -246,173 +182,116 @@ textarea.human {
   gap: var(--s2);
   min-height: var(--control-h);
   padding: 0 var(--s4);
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--edge);
   border-radius: var(--radius);
-  background: var(--surface);
+  background: none;
   color: var(--ink);
-  font-size: var(--t-sm);
-  font-weight: 500;
+  font-weight: 600;
   line-height: 1.2;
-  white-space: nowrap;
   text-decoration: none;
-  transition:
-    background-color var(--dur-fast) var(--ease),
-    border-color var(--dur-fast) var(--ease),
-    color var(--dur-fast) var(--ease);
+  cursor: pointer;
 }
 
 .btn:hover:not(:disabled) {
   border-color: var(--ink);
-}
-
-.btn:active:not(:disabled) {
   background: var(--sunk);
 }
 
 .btn:disabled {
-  border-style: dashed;
-  background: transparent;
-  color: var(--mute);
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .btn--primary {
-  border-color: var(--trace);
-  background: var(--trace);
-  color: var(--on-accent);
-}
-
-.btn--primary:hover:not(:disabled) {
   border-color: var(--ink);
   background: var(--ink);
   color: var(--bg);
 }
 
-.btn--primary:active:not(:disabled) {
+.btn--primary:hover:not(:disabled) {
   background: var(--ink-2);
 }
 
 .btn--danger {
-  border-color: var(--fault);
-  color: var(--fault);
+  border-color: var(--fail);
+  color: var(--fail);
 }
 
-.btn--danger:hover:not(:disabled) {
-  border-color: var(--fault);
-  background: var(--fault-wash);
-}
-
-.btn--danger.btn--solid:not(:disabled) {
-  background: var(--fault);
-  color: var(--on-accent);
+.btn--danger:hover:not(:disabled),
+.btn--solid {
+  border-color: var(--fail);
+  background: var(--fail);
+  color: var(--on-fail);
 }
 
 .btn--quiet {
+  padding: 0 var(--s3);
   border-color: transparent;
-  background: transparent;
-  color: var(--ink-2);
 }
 
 .btn--quiet:hover:not(:disabled) {
-  border-color: var(--line-strong);
-  color: var(--ink);
+  border-color: transparent;
+}
+
+.btn--hold,
+.btn--hold:hover:not(:disabled) {
+  border-color: var(--on-hold);
+  background: var(--hold);
+  color: var(--on-hold);
 }
 
 .btn--wide {
   width: 100%;
 }
 
-.btn--lg {
-  min-height: 2.5rem;
-}
-
 .btn--sm {
-  min-height: 1.625rem;
-  padding: 0 var(--s2);
-  font-size: var(--t-xs);
+  min-height: 2rem;
+  padding: 0 var(--s3);
+  font-size: var(--t-sm);
 }
 
-.btn svg {
-  width: 0.875rem;
-  height: 0.875rem;
+.text-btn {
+  padding: var(--s1) 0;
+  border: 0;
+  background: none;
+  color: var(--link);
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+  cursor: pointer;
 }
 
-.icon-btn {
-  display: inline-grid;
-  place-items: center;
-  width: var(--control-h);
-  height: var(--control-h);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  color: var(--ink-2);
-  transition:
-    border-color var(--dur-fast) var(--ease),
-    color var(--dur-fast) var(--ease);
-}
+/* ---------- Checkpoint squares: the logo's square, one per recorded state ---------- */
 
-.icon-btn:hover {
-  border-color: var(--line-strong);
-  color: var(--ink);
-}
-
-/* ---------- Shared type primitives ---------- */
-
-.eyebrow {
-  color: var(--mute);
-  font-family: var(--mono);
-  font-size: var(--t-2xs);
-  font-weight: 500;
-  letter-spacing: var(--track-label);
-  text-transform: uppercase;
-}
-
-.note {
-  color: var(--mute);
-  font-size: var(--t-xs);
-  line-height: 1.55;
-}
-
-.field-help {
-  margin-top: var(--s1);
-  color: var(--mute);
-  font-size: var(--t-xs);
-}
-
-.field-error {
-  margin-top: var(--s2);
-  padding: var(--s2) var(--s3);
-  border-left: 2px solid var(--fault);
-  background: var(--fault-wash);
-  color: var(--fault);
-  font-size: var(--t-xs);
-}
-
-.state-line {
-  color: var(--mute);
-  font-size: var(--t-xs);
-}
-
-kbd {
-  padding: 0 0.3em;
-  font-family: var(--mono);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  color: var(--mute);
-  font-size: var(--t-2xs);
-}
-
-/* Semantic status square: the mark's checkpoint glyph, reused at text size. */
-.sq {
+.knot {
   display: inline-block;
   flex: none;
-  width: 0.5625rem;
-  height: 0.5625rem;
-  border: 1.5px solid currentColor;
-  vertical-align: 0.05em;
+  width: 0.75rem;
+  height: 0.75rem;
+  border: 2px solid var(--edge);
+  background: var(--bg);
 }
 
-[data-tone="pass"] > .sq,
-.sq[data-tone="pass"] {
-  background: currentColor;
+[data-state="pass"] > .knot,
+[data-state="done"] > .knot,
+[data-state="start"] > .knot,
+[data-state="said"] > .knot {
+  border-color: var(--pass);
+  background: var(--pass);
+}
+
+[data-state="hold"] > .knot {
+  border-color: var(--ink);
+  background: var(--hold);
+}
+
+[data-state="run"] > .knot,
+[data-state="resume"] > .knot {
+  border-color: var(--link);
+}
+
+[data-state="fail"] > .knot {
+  border-color: var(--fail);
+  background: var(--fail);
 }
 
 .visually-hidden,
@@ -421,7 +300,6 @@ kbd {
   width: 1px;
   height: 1px;
   overflow: hidden;
-  clip: rect(0 0 0 0);
   clip-path: inset(50%);
   white-space: nowrap;
 }
@@ -431,10 +309,9 @@ kbd {
   top: var(--s2);
   left: var(--s2);
   z-index: 60;
-  padding: var(--s2) var(--s3);
-  border: 1px solid var(--trace);
-  background: var(--surface);
-  color: var(--ink);
+  padding: var(--s2) var(--s4);
+  background: var(--ink);
+  color: var(--bg);
   transform: translateY(-200%);
 }
 
@@ -442,13 +319,8 @@ kbd {
   transform: none;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-    scroll-behavior: auto !important;
+@media (forced-colors: active) {
+  .knot {
+    forced-color-adjust: none;
   }
 }

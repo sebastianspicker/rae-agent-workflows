@@ -19,6 +19,7 @@ const CRITERION_TYPES = new Set([
  * Rejects malformed or unsupported gate requests before criteria and schemas are evaluated.
  */
 export function validateInput(input: Input): void {
+  assertObject(input, "input must be a JSON object");
   validateGateRequest(input);
   input.criteria.forEach(validateCriterion);
 }
@@ -32,8 +33,11 @@ export function validateGateRequest(input: Input): void {
 }
 
 export function assertArtifact(artifact: unknown): void {
-  if (!artifact || typeof artifact !== "object" || Array.isArray(artifact))
-    throw badInput("artifact must be a JSON object");
+  assertObject(artifact, "artifact must be a JSON object");
+}
+
+export function assertObject(value: unknown, message: string): void {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw badInput(message);
 }
 
 export function assertOptionalArtifactRef(artifactRef: unknown): void {
@@ -50,6 +54,7 @@ export function assertCriteria(criteria: unknown): void {
 }
 
 export function validateCriterion(c: Input["criteria"][number]): void {
+  assertObject(c, "Each criterion must be an object");
   assertCriterionText(c.name, "Each criterion must have a name");
   assertCriterionText(c.type, "Each criterion must have a type");
   if (!CRITERION_TYPES.has(c.type))

@@ -5,6 +5,12 @@ services:
     environment: { POSTGRES_USER: rae, POSTGRES_PASSWORD: rae-dev-only, POSTGRES_DB: rae_platform }
     ports: ["127.0.0.1:5432:5432"]
     tmpfs: [/tmp]
+    healthcheck:
+      # TCP only: the temporary server used during initialisation listens on the socket alone.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "rae", "-d", "rae_platform"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
   minio:
     image: minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e
     command: server /data --console-address :9001

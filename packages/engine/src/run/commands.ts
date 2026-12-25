@@ -525,7 +525,7 @@ export function runSummarizeProgress(
 
   const summary = summarizeRun(runId, root) as RunSummary;
   const progress = progressView(state, summary, progressPhases(state, PHASES), (phase) =>
-    readPhaseGate(runId, phase),
+    readPhaseGate(runId, phase, root),
   );
   const artifact = buildProgressArtifact(runId, state, summary, progress, new Date().toISOString());
   persistProgressSummary({ runId, root, state, artifact, ensureStateForRun });

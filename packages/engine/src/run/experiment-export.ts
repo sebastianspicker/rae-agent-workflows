@@ -80,6 +80,10 @@ export type ExportRow = Record<ExportColumn, ExportValue>;
 export function flattenTrialRecord(record: ExperimentsTrialRecordV1): ExportRow {
   const { run, outcome, measurements } = record;
   const tokens = measurements.tokens;
+  // Only a record built from run evidence names a model; without it the zeros were never measured.
+  const measured = <T>(value: T): T | null => ("model" in run ? value : null);
+  // Never launched, or recovered after an interruption: the duration is unknown.
+  const untimed = !("model" in run) && run.started_at === run.finished_at;
   const total =
     tokens.measurement_status === "complete"
       ? (tokens.input_tokens ?? 0) + (tokens.output_tokens ?? 0)
@@ -105,19 +109,19 @@ export function flattenTrialRecord(record: ExperimentsTrialRecordV1): ExportRow 
     execution_profile_digest: run.execution_profile_digest ?? null,
     started_at: run.started_at,
     finished_at: run.finished_at,
-    wall_clock_ms: run.wall_clock_ms,
+    wall_clock_ms: untimed ? null : run.wall_clock_ms,
     pass: outcome.pass,
     reached_ship_state: outcome.reached_ship_state,
     acceptance_pass: outcome.acceptance_pass,
     seeded_defects_shipped: outcome.seeded_defects_shipped,
-    provider_attempts: measurements.provider_attempts,
-    nodes_passed: measurements.nodes.passed,
-    nodes_failed: measurements.nodes.failed,
-    nodes_blocked: measurements.nodes.blocked,
-    nodes_stopped: measurements.nodes.stopped,
-    nodes_skipped: measurements.nodes.skipped,
-    repair_rounds: measurements.repair_rounds,
-    changed_paths: measurements.changed_paths,
+    provider_attempts: measured(measurements.provider_attempts),
+    nodes_passed: measured(measurements.nodes.passed),
+    nodes_failed: measured(measurements.nodes.failed),
+    nodes_blocked: measured(measurements.nodes.blocked),
+    nodes_stopped: measured(measurements.nodes.stopped),
+    nodes_skipped: measured(measurements.nodes.skipped),
+    repair_rounds: measured(measurements.repair_rounds),
+    changed_paths: measured(measurements.changed_paths),
     tokens_measurement_status: tokens.measurement_status,
     input_tokens: tokens.input_tokens ?? null,
     cached_input_tokens: tokens.cached_input_tokens ?? null,
@@ -231,6 +235,10 @@ export function renderDatasheet(input: DatasheetInput): string {
   lines.push("- One row per trial record of any status, sorted by sequence.");
   lines.push(
     "- Missing or not applicable values are null in JSONL and empty in CSV; they are never imputed.",
+    "- Attempt, node, repair and path counts are empty without run evidence; wall_clock_ms is also empty for trials that were never launched or were recovered after an interruption.",
+  );
+  lines.push(
+    "- Only rows with status completed are outcomes. A collect-failed row can carry the check results it had when evidence retention failed; the report counts it as missing.",
   );
   lines.push(
     "- Booleans are true/false; failure_layer_labels is a JSON string of the label array.",

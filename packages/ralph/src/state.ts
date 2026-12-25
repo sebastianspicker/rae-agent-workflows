@@ -5,7 +5,7 @@ import { atomicWriteRelative } from "./safe-fs.js";
 import { readRelative } from "./safe-fs.js";
 import { EXIT, RalphError } from "./errors.js";
 import { isoUtc, safeRelativePath, sha256 } from "./util.js";
-import { storyById, validatePrdValue } from "./prd.js";
+import { reloadPrd, storyById, validatePrdValue } from "./prd.js";
 import type { Mode, Prd, RuntimePaths, Story } from "./types.js";
 
 function stable(value: unknown): string {
@@ -18,22 +18,25 @@ function stable(value: unknown): string {
   return JSON.stringify(value);
 }
 
+/** Everything about a story except its status. */
+function definition(story: Story): object {
+  return {
+    id: story.id,
+    title: story.title,
+    priority: story.priority,
+    mode: story.mode,
+    scope: story.scope,
+    acceptance_criteria: story.acceptance_criteria,
+    objective: story.objective ?? "",
+    steps: story.steps ?? [],
+    verification: story.verification ?? [],
+    out_of_scope: story.out_of_scope ?? [],
+    notes: story.notes ?? "",
+  };
+}
+
 function definitions(prd: Prd): unknown[] {
-  return prd.stories
-    .map((story) => ({
-      id: story.id,
-      title: story.title,
-      priority: story.priority,
-      mode: story.mode,
-      scope: story.scope,
-      acceptance_criteria: story.acceptance_criteria,
-      objective: story.objective ?? "",
-      steps: story.steps ?? [],
-      verification: story.verification ?? [],
-      out_of_scope: story.out_of_scope ?? [],
-      notes: story.notes ?? "",
-    }))
-    .sort((left, right) => left.id.localeCompare(right.id));
+  return [...prd.stories].sort((left, right) => left.id.localeCompare(right.id)).map(definition);
 }
 
 export function fingerprints(prd: Prd): { project: string; ids: string; definitions: string } {
@@ -177,11 +180,39 @@ export function importState(paths: RuntimePaths, prd: Prd, file: string): Prd {
   return next;
 }
 
-export function writePrd(paths: RuntimePaths, prd: Prd, writeRoot = paths.repoRoot): void {
+export function writePrd(paths: RuntimePaths, prd: Prd, writeRoot = paths.repoRoot): string {
   const relativePath = safeRelativePath(
     relative(paths.repoRoot, paths.prdFile).split("\\").join("/"),
   );
-  atomicWriteRelative(writeRoot, relativePath, `${JSON.stringify(prd, null, 2)}\n`);
+  const content = `${JSON.stringify(prd, null, 2)}\n`;
+  atomicWriteRelative(writeRoot, relativePath, content);
+  return content;
+}
+
+/**
+ * Applies a status change to the live PRD rather than to the copy read at start, so edits made
+ * while a story ran are kept. `prd` then holds what was written; the content is returned.
+ */
+function updateStatus(
+  paths: RuntimePaths,
+  prd: Prd,
+  ids: string[],
+  change: (story: Story) => void,
+  writeRoot = paths.repoRoot,
+): string {
+  const live = reloadPrd(paths);
+  for (const id of ids) {
+    const story = live.stories.find((item) => item.id === id);
+    if (!story || stable(definition(story)) !== stable(definition(storyById(prd, id))))
+      throw new RalphError(
+        `Story ${id} was changed or removed in ${paths.prdFile} during this run; its status was not written`,
+        EXIT.prd,
+      );
+    change(story);
+  }
+  const content = writePrd(paths, live, writeRoot);
+  Object.assign(prd, live);
+  return content;
 }
 
 export function markPassed(
@@ -190,44 +221,42 @@ export function markPassed(
   id: string,
   reportPath: string,
   writeRoot = paths.repoRoot,
-): void {
-  const story = storyById(prd, id);
-  story.passes = true;
-  story.skipped = false;
-  story.report_path = reportPath;
-  story.completed_at = isoUtc();
-  delete story.skip_reason;
-  delete story.skipped_at;
-  writePrd(paths, prd, writeRoot);
+): string {
+  return updateStatus(
+    paths,
+    prd,
+    [id],
+    (story) => {
+      story.passes = true;
+      story.skipped = false;
+      story.report_path = reportPath;
+      story.completed_at = isoUtc();
+      delete story.skip_reason;
+      delete story.skipped_at;
+    },
+    writeRoot,
+  );
 }
 
-export function resetStory(paths: RuntimePaths, prd: Prd, id: string): void {
-  const story = storyById(prd, id);
+function reopen(story: Story): void {
   story.passes = false;
   story.skipped = false;
   delete story.report_path;
   delete story.completed_at;
   delete story.skip_reason;
   delete story.skipped_at;
-  writePrd(paths, prd);
+}
+
+export function resetStory(paths: RuntimePaths, prd: Prd, id: string): void {
+  updateStatus(paths, prd, [id], reopen);
   clearFailure(paths, id);
 }
 
 export function resetSkipped(paths: RuntimePaths, prd: Prd): number {
-  let count = 0;
-  for (const story of prd.stories)
-    if (story.skipped) {
-      count++;
-      story.passes = false;
-      story.skipped = false;
-      delete story.report_path;
-      delete story.completed_at;
-      delete story.skip_reason;
-      delete story.skipped_at;
-    }
-  if (count) writePrd(paths, prd);
+  const ids = prd.stories.filter((story) => story.skipped).map((story) => story.id);
+  if (ids.length) updateStatus(paths, prd, ids, reopen);
   writeFailures(paths, new Map());
-  return count;
+  return ids.length;
 }
 
 function failureFile(paths: RuntimePaths): string {
@@ -245,7 +274,7 @@ function failures(paths: RuntimePaths): Map<string, number> {
       .filter(Boolean)) {
       const match = /^([^\t]+)\t([1-9]\d*)$/u.exec(line);
       if (!match || result.has(match[1] ?? "") || !Number.isSafeInteger(Number(match[2])))
-        throw new RalphError("Story failure state is invalid", EXIT.scope);
+        throw new RalphError(`Story failure state is invalid: ${failureFile(paths)}`, EXIT.scope);
       result.set(match[1] ?? "", Number(match[2]));
     }
     return result;
@@ -278,14 +307,14 @@ export function clearFailure(paths: RuntimePaths, id: string): void {
   writeFailures(paths, values);
 }
 export function skipStory(paths: RuntimePaths, prd: Prd, id: string, reason: string): void {
-  const story = storyById(prd, id);
-  story.passes = false;
-  story.skipped = true;
-  story.skip_reason = reason;
-  story.skipped_at = isoUtc();
-  delete story.report_path;
-  delete story.completed_at;
-  writePrd(paths, prd);
+  updateStatus(paths, prd, [id], (story) => {
+    story.passes = false;
+    story.skipped = true;
+    story.skip_reason = reason;
+    story.skipped_at = isoUtc();
+    delete story.report_path;
+    delete story.completed_at;
+  });
 }
 
 export function writeProgress(

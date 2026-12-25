@@ -36,12 +36,12 @@ function normalizedPart(value: unknown): NormalizedPart {
   if (typeof part.text === "string") normalized.text_bytes = Buffer.byteLength(part.text);
   return normalized;
 }
-function validateFinalArtifact(texts: string[]): JsonObject {
-  if (texts.length !== 1)
-    throw new Error(`OpenCode must emit exactly one final text artifact; received ${texts.length}`);
+/** The answer is the last text after the last tool call; earlier text is commentary. */
+function validateFinalArtifact(text: string | null): JsonObject {
+  if (text === null) throw new Error("OpenCode emitted no final text artifact");
   let artifact: unknown;
   try {
-    artifact = JSON.parse(texts[0]?.trim() ?? "");
+    artifact = JSON.parse(text.trim());
   } catch (error) {
     throw new Error(
       `OpenCode returned invalid final JSON: ${error instanceof Error ? error.message : String(error)}`,
@@ -51,12 +51,10 @@ function validateFinalArtifact(texts: string[]): JsonObject {
     throw new Error("OpenCode final artifact must be a JSON object");
   return artifact as JsonObject;
 }
-function collectEvents(lines: string[]): { events: NormalizedEvent[]; texts: string[] } {
-  const events: NormalizedEvent[] = [],
-    texts: string[] = [];
+function collectEvents(lines: string[]): { events: NormalizedEvent[]; finalText: string | null } {
+  const events: NormalizedEvent[] = [];
+  let finalText: string | null = null;
   for (const [index, line] of lines.entries()) {
-    if (Buffer.byteLength(line) > MAX_EVENT_LINE_BYTES)
-      throw new Error(`OpenCode event ${index + 1} exceeds the line limit`);
     let event: unknown;
     try {
       event = JSON.parse(line);
@@ -72,14 +70,20 @@ function collectEvents(lines: string[]): { events: NormalizedEvent[]; texts: str
       isJsonObject(event.part) &&
       typeof event.part.text === "string"
     ) {
-      texts.push(event.part.text);
+      // Tool events may carry whole files and are reduced to their type and status; the captured
+      // output as a whole is already bounded. Only text is kept, so only text has its own limit.
+      if (Buffer.byteLength(line) > MAX_EVENT_LINE_BYTES)
+        throw new Error(`OpenCode event ${index + 1} exceeds the line limit`);
+      finalText = event.part.text;
+    } else if (isJsonObject(event) && isJsonObject(event.part) && "tool" in event.part) {
+      finalText = null;
     }
     if (isJsonObject(event) && event.type === "error") {
       const detail = redact(JSON.stringify(event.error ?? event.part ?? event)).slice(0, 500);
       throw new Error(`OpenCode emitted a terminal error event: ${detail}`);
     }
   }
-  return { events, texts };
+  return { events, finalText };
 }
 interface EventLogContext {
   authorizedRoot: string;
@@ -97,7 +101,7 @@ export function parseEvents(
     .filter((line) => line.trim());
   if (lines.length < 1 || lines.length > MAX_EVENT_COUNT)
     throw new Error("OpenCode emitted an invalid event count");
-  const { events, texts } = collectEvents(lines);
+  const { events, finalText } = collectEvents(lines);
   const body = `${events.map((event) => JSON.stringify(event)).join("\n")}\n`;
   if (eventLogContext && typeof eventLogContext === "object")
     replacePrivateFile({
@@ -105,7 +109,7 @@ export function parseEvents(
       destination: eventLogContext.eventLogPath,
       body,
     });
-  return { artifact: validateFinalArtifact(texts), eventCount: events.length };
+  return { artifact: validateFinalArtifact(finalText), eventCount: events.length };
 }
 export function brokerEvidence(
   runtime: { evidencePath: string },

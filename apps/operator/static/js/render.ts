@@ -1,6 +1,7 @@
 /** DOM renderers for runs, docket ledger, checkpoint, and evidence. */
 
-import { renderTaskView, renderSavedDecision, taskCompleted } from "./task-view.js";
+import { renderRecord } from "./record.js";
+import { pendingCheckpoint, renderPendingDetail, renderTaskView } from "./task-view.js";
 import { currentRun, elements, selectedSummary, state } from "./state.js";
 import {
   formatCost,
@@ -11,14 +12,24 @@ import {
   icon,
   middleCut,
   needsDecision,
+  notRunning,
   phaseLabel,
   relativeTime,
   runTone,
-  shortRef,
   spansMultipleDays,
+  statusLabel,
   tone,
 } from "./format.js";
+import { renderRunInstances } from "./workflows.js";
 import type { OperatorEvent, OperatorRun } from "./types.js";
+
+/** Shown in place of the event log while the engine holds the run's state. */
+export const EVENTS_PAUSED = "Events are unavailable during a write phase.";
+
+/** The one polite status region for changes the operator did not cause. */
+export function announce(message: string): void {
+  elements["run-announcer"].textContent = message;
+}
 
 interface NodeOptions {
   className?: string;
@@ -26,16 +37,6 @@ interface NodeOptions {
   attrs?: Record<string, string>;
   dataset?: Record<string, string>;
 }
-interface PhaseProgress {
-  complete: boolean;
-  isLive: boolean;
-  rowState: "done" | "live" | "wait";
-}
-interface GateInfo {
-  word: string;
-  cls: string;
-}
-type Checkpoint = NonNullable<OperatorRun["checkpoints"]>[number];
 
 function node<K extends keyof HTMLElementTagNameMap>(
   tagName: K,
@@ -77,46 +78,51 @@ export function visibleRuns(): OperatorRun[] {
   return state.runs.filter((run) => {
     const matchesFilter = state.runFilter === "all" || runTone(run) === state.runFilter;
     const searchable =
-      `${run.task} ${run.id} ${run.branch} ${run.status} ${phaseLabel(run.current_phase)}`.toLowerCase();
+      `${run.task ?? ""} ${run.id} ${run.branch ?? ""} ${statusLabel(run)} ${run.status} ${phaseLabel(run.current_phase)}`.toLowerCase();
     return matchesFilter && (!query || searchable.includes(query));
   });
 }
 
 function runRowState(run: OperatorRun): { state: string; word: string } {
-  if (needsDecision(run)) return { state: "hold", word: "Needs decision" };
-  if (run.status === "waiting") return { state: "active", word: "Waiting" };
-  return { state: tone(run.status), word: humanize(run.status || "unknown") };
+  if (needsDecision(run)) return { state: "hold", word: "Needs your decision" };
+  const phase = run.current_phase ? ` ${phaseLabel(run.current_phase)}` : "";
+  if (notRunning(run)) return { state: "open", word: statusLabel(run) };
+  if (run.status === "unreadable") return { state: "fail", word: statusLabel(run) };
+  if (run.status === "waiting")
+    return { state: "run", word: phase ? `Waiting in${phase}` : "Waiting" };
+  if (run.status === "running") return { state: "run", word: `Running${phase}` };
+  if (run.status === "phase-active") return { state: "run", word: `Writing${phase}` };
+  if (run.status === "stop-requested") return { state: "run", word: statusLabel(run) };
+  const value = tone(run.status);
+  return {
+    state: value === "pass" ? "pass" : value === "error" ? "fail" : "open",
+    word: humanize(run.status || "unknown"),
+  };
 }
 
 function runRow(run: OperatorRun): HTMLLIElement {
   const { state: rowState, word } = runRowState(run);
-  const status = node("span", { className: "run-row__state" }, [
-    node("span", { className: "sq", attrs: { "aria-hidden": "true" } }),
-    word,
-  ]);
+  const time = relativeTime(run.updated_at || run.started_at);
   const button = node(
     "button",
     {
       className: "run-row",
       attrs: {
         type: "button",
-        "data-state": rowState,
         ...(run.id === state.runId ? { "aria-current": "true" } : {}),
       },
       dataset: { runId: run.id, tone: runTone(run) },
     },
     [
-      status,
       node("span", { className: "run-row__task", text: run.task || run.id }),
-      node("span", {
-        className: "run-row__id mono",
+      node("span", { className: "run-row__state", attrs: { "data-state": rowState } }, [
+        node("span", { className: "knot", attrs: { "aria-hidden": "true" } }),
+        `${word}, ${time}`,
+      ]),
+      node("code", {
+        className: "run-row__id",
         text: middleCut(run.id, 28),
         attrs: { title: run.id },
-      }),
-      node("span", { className: "run-row__phase", text: phaseLabel(run.current_phase) }),
-      node("span", {
-        className: "run-row__time",
-        text: relativeTime(run.updated_at || run.started_at),
       }),
     ],
   );
@@ -140,37 +146,68 @@ function restoreRunRowFocus(runId: string | undefined): void {
   }
 }
 
-let baseTitle: string | null = null;
+const NO_PROJECT_TITLE = "No repository is open";
+const NO_PROJECT_COPY = "Restart the operator server with\n--project <path to a repository>.";
 
-/** Shows how many runs wait on a human decision in the top bar and the document title. */
+let baseTitle: string | null = null;
+let announcedPending = 0;
+
+/** Shows how many runs wait on a human decision in the top bar, title and tab icon. */
 export function renderDecisionIndicator(): void {
-  const pending = state.runs.filter(needsDecision).length;
+  const waiting = state.runs.filter(needsDecision);
+  const pending = waiting.length;
   baseTitle ??= String(document.title ?? "").replace(/^\(\d+\)\s*/, "");
   document.title = pending > 0 ? `(${pending}) ${baseTitle}` : baseTitle;
-  elements["decisions-pending"].hidden = pending === 0;
-  const noun = pending === 1 ? "decision" : "decisions";
-  elements["decisions-pending-count"].textContent = String(pending);
-  elements["decisions-pending-label"].textContent = `${noun} pending`;
+  if (pending > announcedPending)
+    announce(`${pending} ${pending === 1 ? "decision" : "decisions"} waiting.`);
+  announcedPending = pending;
+  const tabIcon = document.querySelector?.('link[rel="icon"]');
+  tabIcon?.setAttribute(
+    "href",
+    (tabIcon.getAttribute("href") ?? "").replace(
+      /favicon(?:-hold)?\.svg$/,
+      pending > 0 ? "favicon-hold.svg" : "favicon.svg",
+    ),
+  );
+  // The open run already shows its own decision; the bar only points at the others.
+  const open = document.body?.dataset.runView === "selected" ? state.runId : null;
+  const others = waiting.filter((run) => run.id !== open).length;
+  elements["decisions-pending"].hidden = others === 0;
+  const label = `${open ? "other " : ""}${others === 1 ? "decision" : "decisions"} waiting`;
+  elements["decisions-pending-count"].textContent = String(others);
+  elements["decisions-pending-label"].textContent = label;
   // Narrow windows show only the count; the name keeps the full meaning.
-  elements["decisions-pending"].setAttribute("aria-label", `${pending} ${noun} pending`);
+  elements["decisions-pending"].setAttribute("aria-label", `${others} ${label}`);
+}
+
+/** Says why the list is empty and offers only the actions that can work. */
+function renderEmptyList(): void {
+  const [title, text] = state.runsError
+    ? ["Runs unavailable", state.runsError]
+    : !state.projectId
+      ? [NO_PROJECT_TITLE, NO_PROJECT_COPY]
+      : state.runs.length
+        ? ["No matching runs", "Clear the search or change the state filter."]
+        : ["No runs yet", "Start a bounded run for this project."];
+  const heading = elements["runs-empty"].querySelector("strong");
+  const copy = elements["runs-empty"].querySelector("span");
+  const action = elements["runs-empty"].querySelector<HTMLButtonElement>("[data-new-run]");
+  if (heading) heading.textContent = title;
+  if (copy) copy.textContent = text;
+  if (action) action.hidden = Boolean(state.runsError) || !state.projectId || state.runs.length > 0;
+  elements["runs-retry"].hidden = !state.runsError;
+}
+
+export function announceMatches(): void {
+  const count = visibleRuns().length;
+  announce(`${count} ${count === 1 ? "run" : "runs"} shown.`);
 }
 
 export function renderRuns(): void {
   elements["runs-loading"].hidden = true;
   const visible = visibleRuns();
   elements["runs-empty"].hidden = visible.length !== 0;
-  if (!visible.length) {
-    const hasCatalogRuns = state.runs.length > 0;
-    const heading = elements["runs-empty"].querySelector("strong");
-    const copy = elements["runs-empty"].querySelector("span");
-    const action = elements["runs-empty"].querySelector<HTMLButtonElement>("[data-new-run]");
-    if (heading) heading.textContent = hasCatalogRuns ? "No matching runs" : "No runs yet";
-    if (copy)
-      copy.textContent = hasCatalogRuns
-        ? "Clear the search or change the state filter."
-        : "Start a bounded run for this project.";
-    if (action) action.hidden = hasCatalogRuns;
-  }
+  if (!visible.length) renderEmptyList();
   const focused = focusedRunRow();
   elements["runs-list"].replaceChildren(...visible.map(runRow));
   restoreRunRowFocus(focused);
@@ -195,113 +232,24 @@ export function renderRunControls(run: OperatorRun | null): void {
   ] as const) {
     const containment = key === "stop" || key === "interrupt";
     const source = containment ? containmentSource : run;
-    element.disabled =
-      !source?.controls?.[key] || state.actionPending || (!containment && detailBlocked);
+    // An action the run does not offer is absent; one that is only busy stays visible.
+    element.hidden = !source?.controls?.[key];
+    const busy = containment
+      ? state.containmentPending.has(key)
+      : state.actionPending || state.containmentPending.size > 0 || detailBlocked;
+    element.disabled = element.hidden || busy;
   }
-}
-
-function gateWord(status: unknown): GateInfo {
-  const value = tone(status);
-  if (value === "pass") return { word: "pass", cls: "g-pass" };
-  if (value === "error") return { word: "fail", cls: "g-fail" };
-  if (value === "active") return { word: "hold", cls: "g-hold" };
-  return { word: "—", cls: "g-wait" };
-}
-
-function artifactCell(run: OperatorRun, phase: string): string {
-  const gate = run.gates?.find((item) => item.phase === phase || item.gate_id === `${phase}-gate`);
-  return gate?.artifact_ref ? shortRef(gate.artifact_ref) : "—";
-}
-
-function claimCell(rowState: PhaseProgress["rowState"], hasPendingCheckpoint: boolean): string {
-  if (rowState === "wait") return "—";
-  return rowState === "live" && hasPendingCheckpoint ? "unbound" : "local";
-}
-
-function phaseProgress(
-  run: OperatorRun,
-  phase: string,
-  index: number,
-  activeIndex: number,
-  pending: Checkpoint | null,
-): PhaseProgress {
-  const complete =
-    (run.completed_gates ?? []).includes(`${phase}-gate`) ||
-    (activeIndex >= 0 && index < activeIndex);
-  const isLive = index === activeIndex || Boolean(pending && pending.phase === phase);
-  const rowState = complete && !isLive ? "done" : isLive ? "live" : "wait";
-  return { complete, isLive, rowState };
-}
-
-function phaseGateInfo(
-  run: OperatorRun,
-  phase: string,
-  progress: PhaseProgress,
-  pending: Checkpoint | null,
-): GateInfo {
-  const gate = run.gates?.find(
-    (item) => item.phase === phase || String(item.gate_id || "").startsWith(phase),
-  );
-  return progress.rowState === "wait"
-    ? { word: "—", cls: "g-wait" }
-    : progress.isLive && pending
-      ? { word: "hold", cls: "g-hold" }
-      : gateWord(gate?.status ?? (progress.complete ? "pass" : "pending"));
-}
-
-function phaseRowCells(
-  run: OperatorRun,
-  phase: string,
-  index: number,
-  progress: PhaseProgress,
-  gateInfo: GateInfo,
-  pending: Checkpoint | null,
-): HTMLTableCellElement[] {
-  const claim = claimCell(progress.rowState, Boolean(pending && progress.isLive));
-  return [
-    tableCell(node("span", { className: "mono", text: String(index + 1).padStart(2, "0") })),
-    tableCell(phase),
-    tableCell(node("span", { className: "mono", text: artifactCell(run, phase) })),
-    tableCell(node("span", { className: `g ${gateInfo.cls}`, text: gateInfo.word })),
-    tableCell(claim, { className: `claim${claim === "unbound" ? " is-open" : ""}` }),
-  ];
-}
-
-function phaseRow(
-  run: OperatorRun,
-  phase: string,
-  index: number,
-  activeIndex: number,
-  pending: Checkpoint | null,
-): HTMLTableRowElement {
-  const progress = phaseProgress(run, phase, index, activeIndex, pending);
-  const gateInfo = phaseGateInfo(run, phase, progress, pending);
-  return node(
-    "tr",
-    {
-      className: `is-${progress.rowState}${progress.isLive ? " is-selected" : ""}`,
-      attrs: progress.isLive ? { "aria-current": "step" } : {},
-      dataset: { stage: phase },
-    },
-    phaseRowCells(run, phase, index, progress, gateInfo, pending),
-  );
-}
-
-export function renderRunPhases(run: OperatorRun): void {
-  const phases = run.phase_order ?? [];
-  // A completed run has no live phase; rows show only gates the run actually recorded.
-  const activeIndex = taskCompleted(run) ? -1 : phases.indexOf(run.current_phase ?? "");
-  const pending = run.checkpoints?.find((item) => item.status === "pending") ?? null;
-  elements["phase-list"].replaceChildren(
-    ...phases.map((phase, index) => phaseRow(run, phase, index, activeIndex, pending)),
-  );
 }
 
 export function renderRunSummary(run: OperatorRun): void {
   const gates = run.gates ?? [];
   const resources = run.resources ?? {};
   const gatesPassed = gates.filter((gate) => tone(gate.status) === "pass").length;
-  elements["gate-count"].textContent = `${gatesPassed} / ${gates.length}`;
+  elements["gate-count"].textContent = gates.length
+    ? `${gatesPassed} / ${gates.length}`
+    : run.gates === null
+      ? "Unavailable"
+      : "None recorded";
   elements["artifact-count"].textContent = formatNumber(run.evidence?.present);
   elements["agent-count"].textContent = formatNumber(resources.agent_calls);
   elements["input-count"].textContent = formatNumber(resources.input);
@@ -310,67 +258,115 @@ export function renderRunSummary(run: OperatorRun): void {
   elements["updated-value"].textContent = formatDateTime(run.updated_at);
 }
 
+function emptyWorkspaceCopy(): [string, string] {
+  if (state.runsError) return ["Runs unavailable", state.runsError];
+  if (!state.projectId) return [NO_PROJECT_TITLE, NO_PROJECT_COPY];
+  if (state.detailLoading) return ["Loading run details…", ""];
+  if (state.detailError) return ["Run details unavailable", state.detailError];
+  return state.runs.length
+    ? ["Select a run", "Open a run to read its record and decide at its checkpoints."]
+    : [
+        "Describe your first task",
+        "Describe a bounded repository change to start a run in this project.",
+      ];
+}
+
 function renderEmptyWorkspace(): void {
+  const [title, text] = emptyWorkspaceCopy();
   const emptyTitle = elements["workspace-empty"].querySelector("h1");
-  if (emptyTitle)
-    emptyTitle.textContent = state.detailLoading
-      ? "Loading run details…"
-      : state.detailError
-        ? "Run details unavailable"
-        : state.runs.length
-          ? "Select a run"
-          : "Describe your first task";
+  if (emptyTitle) emptyTitle.textContent = title;
   const emptyCopy = elements["workspace-empty"].querySelector("p");
-  if (emptyCopy)
-    emptyCopy.textContent = state.runs.length
-      ? "Choose a durable run to inspect its phases, projected evidence, resources, and human decisions."
-      : "Describe a bounded repository change to start a run in this project.";
+  if (emptyCopy) emptyCopy.textContent = text;
+  const start = elements["workspace-empty"].querySelector<HTMLButtonElement>("[data-new-run]");
+  if (start) start.hidden = Boolean(state.runsError) || !state.projectId;
+  elements["new-run-button"].hidden = !state.projectId;
+}
+
+let announcedRun: { id: string; word: string } | null = null;
+
+function announceRunChange(run: OperatorRun): void {
+  const word = needsDecision(run) ? "Needs your decision" : statusLabel(run);
+  if (announcedRun?.id === run.id && announcedRun.word !== word) announce(`This run: ${word}.`);
+  announcedRun = { id: run.id, word };
+}
+
+/** While details load or after they failed, only a previously loaded detail counts. */
+function detailRun(): OperatorRun | null {
+  if (!state.detailLoading && !state.detailError) return currentRun();
+  return state.runDetail?.id === state.runId ? state.runDetail : null;
 }
 
 export function renderRun(): void {
-  const run = currentRun();
-  elements["workspace-empty"].hidden = Boolean(run);
-  elements["run-content"].hidden = !run;
+  const run = detailRun();
+  // The summary row carries the header and the containment controls until details arrive.
+  const shown = run ?? selectedSummary();
+  elements["workspace-empty"].hidden = Boolean(shown);
+  elements["run-content"].hidden = !shown;
+  elements["detail-retry"].hidden = !state.detailError;
+  elements["run-details"].hidden = !run;
   renderEmptyWorkspace();
   renderRunControls(run);
   renderCheckpoint(run);
-  if (!run) {
+  renderRunInstances();
+  if (!shown) {
     elements["context-started"].textContent = "Unavailable";
     return;
   }
-  elements["run-title"].textContent = run.id;
-  elements["run-branch"].textContent = run.branch || "Not recorded";
-  renderTaskHeadline(run);
-  elements["run-workspace"].textContent =
-    run.workspace_mode === "guarded"
-      ? `${run.workspace_label} · guarded phase`
-      : `${run.workspace_label} · ${humanize(run.workspace_mode)}`;
-  elements["run-terminal"].textContent = humanize(run.status);
+  announceRunChange(shown);
+  elements["run-title"].textContent = shown.id;
+  elements["run-branch"].textContent = shown.branch || "Not recorded";
+  renderTaskHeadline(shown);
+  if (!run) {
+    renderPendingDetail(shown, state.detailLoading, state.detailError);
+    return;
+  }
+  elements["run-workspace"].textContent = run.workspace_label
+    ? `${run.workspace_label} (${humanize(run.workspace_mode).toLowerCase()})`
+    : "Not recorded";
+  elements["run-terminal"].textContent = statusLabel(run);
   elements["run-terminal"].dataset.tone = tone(run.status);
   elements["context-started"].textContent = formatDateTime(run.started_at);
-  renderTaskView(run);
-  renderRunPhases(run);
+  if (renderTaskView(run)) renderRecord(run);
   renderRunSummary(run);
+}
+
+let renderedTask = "";
+
+/** The part of the full task that the headline does not already say. */
+function taskRemainder(headline: string, full: string): string {
+  const whole = full.trim();
+  if (!whole || whole === headline) return "";
+  return whole.startsWith(`${headline}\n`) ? whole.slice(headline.length).trim() : whole;
 }
 
 /** Clamps a long task to a few lines and offers a disclosure only when text is actually cut. */
 function renderTaskHeadline(run: OperatorRun): void {
   const task = elements["run-task"];
+  const full = elements["run-task-full"];
   const toggle = elements["task-toggle"];
   const text = run.task || "No task recorded";
-  if (task.textContent !== text) {
+  const rest = taskRemainder(text, run.task_full ?? "");
+  const signature = JSON.stringify([run.id, text, rest]);
+  if (signature !== renderedTask) {
+    renderedTask = signature;
     task.textContent = text;
+    full.textContent = rest;
+    full.hidden = !rest;
     task.dataset.expanded = "false";
+    full.dataset.expanded = "false";
     toggle.setAttribute("aria-expanded", "false");
     toggle.textContent = "Show full task";
   }
   const expanded = task.dataset.expanded === "true";
-  toggle.hidden = !expanded && !(task.scrollHeight > task.clientHeight + 1);
+  // Descenders overflow the tight last line by a few pixels; a cut line overflows by far more.
+  const cut = [task, full].some((part) => part.scrollHeight > part.clientHeight + 8);
+  toggle.hidden = !expanded && !cut;
 }
 
 export function toggleTaskHeadline(): void {
   const expanded = elements["run-task"].dataset.expanded !== "true";
   elements["run-task"].dataset.expanded = String(expanded);
+  elements["run-task-full"].dataset.expanded = String(expanded);
   elements["task-toggle"].setAttribute("aria-expanded", String(expanded));
   elements["task-toggle"].textContent = expanded ? "Show less" : "Show full task";
 }
@@ -384,37 +380,19 @@ function renderDecisionControls(pending: boolean): void {
 
 let renderedCheckpointIdentity = "";
 
-function renderEmptyCheckpoint(run: OperatorRun | null): void {
-  const heading = elements["checkpoint-empty"].querySelector("h3");
-  if (heading) heading.textContent = "No pending checkpoint";
-  elements["checkpoint-empty-copy"].textContent = run
-    ? `No decision is waiting for this ${humanize(run.status).toLowerCase()} run.`
-    : "Select a run to inspect its decision state.";
-  elements["next-step-copy"].textContent =
-    "This console exposes no commit, push, publish, or deploy action.";
-  renderSavedDecision(run);
-}
-
 export function renderCheckpoint(run: OperatorRun | null): void {
-  const checkpoint = run?.checkpoints?.find((item) => item.status === "pending") ?? null;
+  const checkpoint = pendingCheckpoint(run) ?? null;
   elements["checkpoint-empty"].hidden = Boolean(checkpoint);
   elements["checkpoint-content"].hidden = !checkpoint;
-  elements["review-jump"].hidden = !checkpoint;
-  elements["decision-panel"].hidden = Boolean(run && taskCompleted(run));
   const identity = checkpoint ? `${state.projectId}:${run?.id}:${checkpoint.checkpoint_id}` : "";
   const checkpointChanged = identity !== renderedCheckpointIdentity;
   if (checkpoint) renderedCheckpointIdentity = identity;
   renderDecisionControls(Boolean(checkpoint));
-  if (!checkpoint) {
-    renderEmptyCheckpoint(run);
-    return;
-  }
-  const savedDecision = document.getElementById("saved-decision");
-  if (savedDecision) savedDecision.hidden = true;
+  if (!checkpoint) return;
   elements["checkpoint-title"].textContent =
     checkpoint.purpose === "ship"
-      ? "Release checkpoint"
-      : `${phaseLabel(checkpoint.phase)} checkpoint`;
+      ? "Release checkpoint: your decision"
+      : `${phaseLabel(checkpoint.phase)} checkpoint: your decision`;
   elements["checkpoint-message"].textContent = checkpoint.message ?? "";
   if (checkpointChanged) {
     elements["checkpoint-rationale"].value = "";
@@ -422,10 +400,8 @@ export function renderCheckpoint(run: OperatorRun | null): void {
     elements["decision-error"].hidden = true;
   }
   elements["checkpoint-meta"].textContent =
-    `Human checkpoint · ${checkpoint.checkpoint_id ?? "unavailable"} · open · ${formatDateTime(checkpoint.requested_at)}`;
+    `${checkpoint.checkpoint_id ?? "Checkpoint"}, requested ${formatDateTime(checkpoint.requested_at)}`;
   elements["checkpoint-content"].dataset.checkpointId = checkpoint.checkpoint_id ?? "";
-  elements["next-step-copy"].textContent =
-    "Does not commit, push, publish, deploy, replace policy, expose the custom provider, or force-clean a dirty worktree.";
 }
 
 function eventDetails(event: OperatorEvent, status: string): string {
@@ -436,7 +412,7 @@ function eventDetails(event: OperatorEvent, status: string): string {
     `Projected status ${status}`,
   ]
     .filter(Boolean)
-    .join(" · ");
+    .join(", ");
 }
 
 function eventToggle(
@@ -450,7 +426,7 @@ function eventToggle(
       type: "button",
       "aria-expanded": "false",
       "aria-controls": detailId,
-      "aria-label": `Show details for ${humanize(event.event)}`,
+      "aria-label": `Show details for ${humanize(event.event)}, event ${event.seq}`,
     },
   });
   toggle.append(icon("arrow"));
@@ -555,21 +531,22 @@ export function renderEvents(): void {
     renderedWithDate = withDate;
   }
   if (state.eventError) {
-    elements["event-count"].textContent = "Unavailable";
+    const paused = state.eventError === EVENTS_PAUSED;
+    elements["event-count"].textContent = paused ? "Paused" : "Unavailable";
     elements["event-list"].replaceChildren(
       eventMessageRow({
         category: "Runtime",
-        title: "Evidence unavailable",
+        title: paused ? "Events paused" : "Evidence unavailable",
         reference: state.eventError,
-        toneValue: "error",
-        iconName: "reject",
-        result: "Error",
+        toneValue: paused ? "muted" : "error",
+        iconName: paused ? "info" : "reject",
+        result: paused ? "Waiting" : "Error",
       }),
     );
     return;
   }
   elements["event-count"].textContent =
-    `${state.events.length} projected ${state.events.length === 1 ? "event" : "events"}`;
+    `${state.events.length} ${state.events.length === 1 ? "event" : "events"}`;
   if (state.events.length && renderedCount > 0) {
     const rows = state.events
       .slice(renderedCount)
@@ -583,8 +560,8 @@ export function renderEvents(): void {
     : [
         eventMessageRow({
           category: "Run",
-          title: "No projected events yet",
-          reference: "The sanitized stream is empty for this run.",
+          title: "No events yet",
+          reference: "This run has not written any.",
           toneValue: "muted",
           iconName: "info",
           result: "Empty",

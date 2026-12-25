@@ -1,7 +1,7 @@
 ---
 status: experimental
 owner: core
-last_reviewed: 2026-10-08
+last_reviewed: 2026-12-25
 source_of_truth: packages/engine/src/cli/experiment.ts
 evidence_links: ../reference/contracts/experiments-v1.md
 ---
@@ -56,7 +56,8 @@ npm run rae -- experiment validate --experiment experiments/my-design.experiment
 
 Use `analysis.unit: "task"` (the report-v2 default) and keep `design.paired`
 true. Repetitions estimate each task's outcome; they are not additional
-independent tasks. Use `analysis.unit: "trial"` only for an explicitly
+independent tasks, and only more tasks can lower the smallest p-value a
+task-level design can reach. Use `analysis.unit: "trial"` only for an explicitly
 conditional trial-level analysis. For a meaningful research study, select
 several independent repositories and tasks, define inclusion criteria in
 advance, and report the scope of generalization. Related tasks can remain
@@ -74,7 +75,20 @@ npm run rae -- experiment validate --experiment experiments/clm-007-context-mode
 `validate` prints the experiment id and digest, the suite id and digest, and the
 number of selected tasks, arms and planned trials. Add `--json` for machine
 output. Contract errors exit 1 with an `ERROR:` line on stderr, for example a
-`suite digest mismatch`.
+`suite digest mismatch`. Each arm's workflow, execution profile and policy
+file is loaded with the same validation as `agent run`, `agent_args` entries
+must not be empty, and `validate` also fails when a bare check command name is
+not on `PATH`. A check command that contains `/` is resolved against the
+trial's worktree.
+
+`validate` and `plan` also print the number of independent units behind the
+primary comparison and the smallest adjusted p-value that comparison could
+reach with complete, perfectly separated results. When that value is not below
+alpha, both warn on stderr: such a design can never return `supported` or
+`refuted`. With task units, Holm correction over four comparisons and alpha
+0.05, at least eight tasks are needed; a single comparison needs six. The
+experiment files committed under `experiments/` have four or two tasks, so
+they exercise the machinery and cannot decide their hypotheses.
 
 ## Plan
 
@@ -92,6 +106,11 @@ The v3 lock also fingerprints every selected local repository tree (paths,
 contents, executable bits) and every arm's workflow, policy and execution
 profile, including default workflow/policy files. Git repositories retain their
 full commit pin.
+
+The trial baseline commits every fixture file, including files that the
+fixture's own `.gitignore` or your global Git ignore rules would skip.
+Committed symlinks, submodules or a tree over the evidence archive limits, in
+either repository kind, make a trial `launch-failed` before the agent starts.
 
 Planning rejects symlinks and non-regular fixture entries, trees over 20,000
 entries or 256 MiB. Only `.git` metadata is excluded; caches and ignored files
@@ -146,7 +165,14 @@ The report counts every `launch-failed` trial as a missing outcome (attrition),
 never as `pass: false`; such model-caused failures therefore widen the pass-rate
 bounds instead of lowering the observed pass rate. Later failures, after some
 node envelope passed, stay measured. Missing or interrupted evaluators produce
-`collect-failed` with unknown acceptance, preserving any measured usage.
+`collect-failed` with unknown acceptance, preserving any measured usage. When
+the checks finished and only archiving the evidence failed, the
+`collect-failed` record keeps their results; the report still counts it as a
+missing outcome.
+
+A run that hits the trial time limit, is cancelled, or overflows its output
+limit is `collect-failed`. Its error names the reason and the retained
+workspace, and the logs hold the last part of each stream.
 
 Things to know:
 
@@ -172,10 +198,11 @@ Things to know:
   (the current directory for a cloned Git repository). Arms with the `command`
   provider are skipped. A failing check exits 1 with the arm and the failing
   check; no lock, marker or trial record is written. `--dry-run` skips it.
-- **Circuit breaker.** After 3 consecutive trials of one invocation that end
-  as `launch-failed` (infrastructure failures), `run` stops launching, prints
-  the reason and exits 2. Written records stay and are never re-run: fix the
-  cause, then use a fresh `--output` directory, or the same directory to
+- **Circuit breaker.** After 3 consecutive trials of one invocation, or 3
+  consecutive trials of one arm, end as `launch-failed` (infrastructure
+  failures), `run` stops launching, prints the reason and exits 2. Written
+  records stay and are never re-run: fix the cause, then use a fresh
+  `--output` directory. Without a cost budget the same directory can also
   continue with the remaining slots.
 - **No budget.** An experiment without `budgets`, run without `--max-trials`,
   prints a warning with the number of trials about to launch; nothing else
@@ -208,10 +235,15 @@ Things to know:
 ## What runs where
 
 Each trial's agent runs inside RAE's usual provider sandbox in an isolated
-worktree. The acceptance checks and seeded-defect detectors then run in that
-worktree as ordinary processes with a sealed environment: no provider key, no
-proxy and no certificate variables reach them, because they import code the
-agent just wrote. Failure excerpts in trial records and the captured logs are
+worktree. The acceptance checks and seeded-defect detectors are not sandboxed.
+They run in that worktree as ordinary processes of your user, with your file
+system and network access, although they execute code the agent just wrote.
+Only their environment is restricted: no provider key, proxy or certificate
+variables, no `CODEX_HOME`, and a new empty directory as `HOME`. That does not
+stop code from reading files by absolute path, so run experiments on untrusted
+tasks or models in a disposable machine or container. Tools that need your real
+`HOME`, such as some version manager shims, do not work in checks.
+Failure excerpts in trial records and the captured logs are
 passed through the provider redaction filter, and the log files are created
 owner-readable only. Keep `logs/`, `work/`, `execution/` and `evidence/` local.
 The evidence archive preserves raw exact bytes, including run requests and
@@ -293,7 +325,10 @@ token measurement counts, the provenance digests and the limitations list.
 npm run rae -- experiment export --experiment experiments/clm-007-context-mode.experiment.json --format all
 ```
 
-`--format` is `jsonl`, `csv` or `all` (default). The command writes
+`--format` is `jsonl`, `csv` or `all` (default). Attempt, node, repair and
+path counts are empty for trials without run evidence, and `wall_clock_ms` is
+empty for trials that were never launched or were recovered after an
+interruption. The command writes
 `export/trials.jsonl`, `export/trials.csv` and `export/DATASHEET.md`. Load the
 table in pandas:
 
@@ -326,7 +361,8 @@ A verdict changes a claim only through the evidence index and the ledger.
    `rejected` after review. Do not delete the experiment.
 5. If the verdict is `inconclusive` or `not-evaluated`, keep the claim
    `provisional`, record what was run and why it could not decide, and plan
-   more repetitions or tasks.
+   more independent tasks. More repetitions of the same tasks do not lower the
+   smallest attainable p-value of a task-level analysis.
 
 ## Related documentation
 
@@ -369,7 +405,8 @@ coverage table shows planned, completed, failed, missing and evaluable counts.
 Pass bounds assign every unknown planned outcome to failure and then success;
 they are identification bounds, not confidence intervals. Raw success counts
 can differ from a task-weighted rate when observed repetition counts differ.
-The verdict is withheld if any arm has unknown primary outcomes or the plan
+The verdict is withheld if any arm has unknown primary outcomes (tasks without
+seeded defects do not count for `seeded_defects_shipped`) or the plan
 truncates the full design. Partial comparisons remain exploratory. One shared
 Holm family covers every reported arm/metric comparison; intervals are
 pointwise. Do not stop collection when a displayed p-value first looks good.

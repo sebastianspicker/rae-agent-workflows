@@ -1,29 +1,55 @@
-/* RAE documentation colors and system fonts, shared with the existing brand assets. */
+/* Maps the console tokens onto VitePress. No colour values here: tokens.css owns them. */
 :root {
-  --vp-font-family-base: var(--rae-body);
-  --vp-font-family-mono: var(--rae-display);
-  --vp-c-brand-1: #1648c7;
-  --vp-c-brand-2: #1f5eff;
-  --vp-c-brand-3: #1545bc;
-  --vp-c-bg: #f4f7f8;
-  --vp-c-bg-alt: #edf2f4;
-  --vp-c-text-1: #14232b;
-  --vp-c-text-2: #415663;
-  --vp-c-divider: #cbd5da;
+  /* VitePress switches with a class, so the tokens follow that instead of the system. */
+  color-scheme: light;
+
+  --vp-font-family-base: var(--sans);
+  --vp-font-family-mono: var(--mono);
+  --vp-c-brand-1: var(--link);
+  --vp-c-brand-2: var(--link);
+  --vp-c-brand-3: var(--link);
+  --vp-c-brand-soft: var(--sunk);
+  --vp-c-bg: var(--bg);
+  --vp-c-bg-alt: var(--sunk);
+  --vp-c-bg-soft: var(--sunk);
+  --vp-c-bg-elv: var(--bg);
+  --vp-c-text-1: var(--ink);
+  --vp-c-text-2: var(--ink-2);
+  --vp-c-text-3: var(--ink-2);
+  --vp-c-border: var(--edge);
+  --vp-c-divider: var(--line);
+  --vp-c-gutter: var(--line);
+  --vp-code-color: var(--ink);
+  --vp-nav-logo-height: 22px;
 }
-.dark {
-  --vp-c-brand-1: #9bb5ff;
-  --vp-c-brand-2: #7da2ff;
-  --vp-c-brand-3: #5988ff;
-  --vp-c-bg: #0e171c;
-  --vp-c-bg-alt: #14232b;
-  --vp-c-text-1: #eef4f3;
-  --vp-c-text-2: #a8b7be;
-  --vp-c-divider: #415663;
+
+:root.dark {
+  color-scheme: dark;
 }
-.VPNavBarTitle .title { font-family: var(--rae-display); }
-.vp-doc table { display: block; overflow-x: auto; }
-.vp-doc mjx-container[display="true"] { overflow-x: auto; overflow-y: hidden; padding-block: .5rem; }
+
+.vp-doc a {
+  text-underline-offset: 0.2em;
+}
+
+.vp-doc table {
+  display: block;
+  overflow-x: auto;
+}
+
+/* The diagrams have a white ground, so they need an edge on a dark page. */
+.dark .vp-doc img[src$=".svg"] {
+  border-radius: var(--radius);
+}
+
+.vp-doc mjx-container[display="true"] {
+  overflow: auto hidden;
+  padding-block: 0.5rem;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { scroll-behavior: auto !important; }
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+  }
 }

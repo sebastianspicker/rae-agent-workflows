@@ -1,3 +1,4 @@
+# Declarative: no RAE code reads or enforces this file.
 # Keep quality evaluation offline and confine temporary output to /tmp.
 network:
   allow: []

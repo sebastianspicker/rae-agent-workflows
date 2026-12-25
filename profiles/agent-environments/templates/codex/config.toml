@@ -1,12 +1,3 @@
-# Publish safe defaults that require local verification before release actions.
-[profile]
-name = "rae-public"
-mode = "safe-default"
-
-[verification]
-command = "npm run verify"
-required = true
-
-[publishing]
-require_clean_worktree = true
-require_release_gate = true
+# Codex project settings installed by RAE.
+# No setting is changed here; add the keys that your project needs.
+# Local verification command: npm run verify

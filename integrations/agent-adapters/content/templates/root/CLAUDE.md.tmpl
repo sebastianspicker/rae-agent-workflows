@@ -6,43 +6,6 @@ Use this repository with the {{RUNNER_TITLE}} adapter pipeline:
 2. Use `{{ADAPTER_ROOT}}/orchestration-pipeline/SKILL.md` as the orchestration entrypoint.
 3. Run `npm run verify --` before proposing completion.
 
-## Claude Code Native Features
-
-Claude Code users get additional native integrations beyond the standard adapter. These integrations apply only to that runner.
-
-### Slash Commands (Skills)
-
-| Command | Description |
-|---------|-------------|
-| `/pipeline` | Run the full orchestration pipeline |
-| `/arm` | Brief formation: convert raw idea to structured requirements |
-| `/design` | Design from validated brief |
-| `/ar` | Adversarial review with parallel reviewers |
-| `/plan` | Implementation planning with task groups |
-| `/pmatch` | Plan-vs-implementation drift check |
-| `/build` | Coordinated parallel build with isolated subagents |
-| `/verify` | Run repository verification suite |
-| `/status` | Report current pipeline state |
-
-### Convenience Commands
-
-| Command | Description |
-|---------|-------------|
-| `/verify` | `npm run verify --` with optional flags |
-| `/init-pipeline` | Initialize a new pipeline run |
-| `/regen-adapters` | Regenerate adapter files from templates |
-| `/pipeline-status` | Read and report pipeline state |
-
-### Path-Specific Rules
-
-Rules auto-load when you touch matching files:
-- `packages/contracts/**`: schema validation and backward-compatibility warnings
-- `integrations/agent-adapters/content/templates/**`: template editing workflow reminders
-- `integrations/agent-adapters/content/<runner>/**`: synchronized files; edit their templates instead
-- `packages/dev-tools/**`: build workflow and workspace conventions
-- `.pipeline/**`, `packages/engine/**`: pipeline state and engine guidance
-- `docs/**`: link validation reminders
-
 ## Architecture Overview
 
 This repository implements a phased orchestration pipeline with 10 delivery stages:

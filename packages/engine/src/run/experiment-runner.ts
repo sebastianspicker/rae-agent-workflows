@@ -22,7 +22,7 @@ import {
   type BoundedProcessResult,
   runBoundedProcess,
 } from "../agents/bounded-process.js";
-import { redact } from "../agents/agent-provider-runtime.js";
+import { boundedProcessFailure, redact } from "../agents/agent-provider-runtime.js";
 import { cliAutonomousEntrypoint } from "../primitives/installation-paths.js";
 import {
   experimentDefaults,
@@ -52,6 +52,7 @@ import {
   writeExperimentArtifact,
 } from "./experiment-journal.js";
 import {
+  archivableBaseline,
   assertTrialWorkspace,
   retainTrialEvidence,
   verifyTrialEvidence,
@@ -161,7 +162,7 @@ export function assertExperimentLock(
   if (lock.schema_version === "3.0.0" && (!lock.inputs || lock.execution_journal !== "1.0.0"))
     throw new Error("journal-enabled experiment lock is missing required provenance");
   if (canonicalJson(lock.trials) !== canonicalJson(planTrials(loaded)))
-    throw new Error("experiment lock trial schedule does not match the design");
+    throw new Error(`experiment lock trial schedule does not match the design${hint}`);
   if (verifyInputs) {
     if (lock.schema_version !== "3.0.0" || lock.execution_journal !== "1.0.0" || !lock.inputs)
       throw new Error(
@@ -286,9 +287,17 @@ export function materializeRepository(
     GIT_AUTHOR_DATE: BASELINE_DATE,
     GIT_COMMITTER_DATE: BASELINE_DATE,
   });
-  const config = ["-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main"];
+  // The fixture is an explicit, fingerprinted tree: no ignore rule may drop files from it.
+  const config = [
+    "-c",
+    "commit.gpgsign=false",
+    "-c",
+    "init.defaultBranch=main",
+    "-c",
+    "core.excludesFile=/dev/null",
+  ];
   boundedGit([...config, "-C", destination, "init", "-q"], env);
-  boundedGit([...config, "-C", destination, "add", "-A"], env);
+  boundedGit([...config, "-C", destination, "add", "-A", "-f"], env);
   const message = `RAE experiment baseline ${suite.suite.suite_id}@${suite.suite.revision}`;
   boundedGit([...config, "-C", destination, "commit", "-q", "-m", message], env);
 }
@@ -377,6 +386,8 @@ async function executeTrial(
       repositoryDir,
       Math.max(1, context.deadline - io.now().getTime()),
     );
+    // Fail before the paid run when its evidence could not be retained afterwards.
+    archivableBaseline(repositoryDir);
   } catch (error) {
     const now = io.now();
     return buildTrialRecord({
@@ -391,13 +402,14 @@ async function executeTrial(
   if (context.signal?.aborted || startedAt.getTime() >= context.deadline)
     throw new Error("trial deadline or cancellation reached before launch");
   let processResult: BoundedProcessResult;
+  const timeoutMs = Math.max(1, context.deadline - io.now().getTime());
   try {
     processResult = await io.spawn({
       command: process.execPath,
       args: [cliAutonomousEntrypoint(), ...trialRunArguments(loaded, arm, task, repositoryDir)],
       cwd: repositoryDir,
       env: process.env,
-      timeoutMs: Math.max(1, context.deadline - io.now().getTime()),
+      timeoutMs,
       signal: context.signal,
     });
   } catch (error) {
@@ -417,13 +429,31 @@ async function executeTrial(
     context.stopReason = "containment-uncertain";
   mkdirSync(join(outputDir, "logs"), { recursive: true, mode: 0o700 });
   const logOptions = { encoding: "utf8" as const, mode: 0o600 };
-  writeFileSync(join(outputDir, stdoutRef), redact(processResult.stdout), logOptions);
+  // A terminated process has empty streams; only its bounded tails are left.
+  const failure = boundedProcessFailure("autonomous run", timeoutMs, processResult);
+  const stderrRef = join("logs", `${trial.trial_id}.stderr.txt`);
   writeFileSync(
-    join(outputDir, "logs", `${trial.trial_id}.stderr.txt`),
-    redact(processResult.stderr),
+    join(outputDir, stdoutRef),
+    failure ? failure.stdoutTail : redact(processResult.stdout),
+    logOptions,
+  );
+  writeFileSync(
+    join(outputDir, stderrRef),
+    failure ? failure.stderrTail : redact(processResult.stderr),
     logOptions,
   );
   const timing = { startedAt, finishedAt };
+  if (failure)
+    return buildTrialRecord({
+      ...base,
+      ...timing,
+      status: "collect-failed",
+      evidenceRefs: [stdoutRef, stderrRef, trialDir],
+      error: excerpt(
+        null,
+        `autonomous run ${processResult.termination?.reason}; workspace retained at ${trialDir}\n${failure.message}`,
+      ),
+    });
   const result = parseFinalRunJson(processResult.stdout);
   if (!result)
     return buildTrialRecord({
@@ -441,6 +471,8 @@ async function executeTrial(
   let evidence: RunEvidence | undefined;
   let acceptance: CheckResult[];
   let seededDefects: CheckResult[];
+  // Set once evaluation has finished, so that a later archive failure keeps the measured results.
+  let measured: { acceptance: CheckResult[]; seededDefects: CheckResult[] } | undefined;
   try {
     if (!isWithinRoot(realpathSync(trialDir), realpathSync(result.workspace_root)))
       throw new Error("run workspace does not belong to the trial");
@@ -455,7 +487,6 @@ async function executeTrial(
     if (
       processResult.signal !== null ||
       processResult.error ||
-      processResult.termination ||
       processResult.backgroundCleanup?.containmentUncertain
     )
       throw new Error("autonomous process did not finish cleanly; outcome is not evaluable");
@@ -500,6 +531,7 @@ async function executeTrial(
     );
     if (context.signal?.aborted || io.now().getTime() >= context.deadline)
       throw new Error("trial deadline or cancellation reached during evaluation");
+    measured = { acceptance, seededDefects };
     const manifest = retainTrialEvidence(
       outputDir,
       context.start,
@@ -512,7 +544,7 @@ async function executeTrial(
       evidenceRefs.length,
       manifest,
       stdoutRef,
-      join("logs", `${trial.trial_id}.stderr.txt`),
+      stderrRef,
       `execution/${trial.trial_id}/started.json`,
     );
     if (context.signal?.aborted || io.now().getTime() >= context.deadline)
@@ -524,6 +556,7 @@ async function executeTrial(
       status: "collect-failed",
       result,
       evidence,
+      ...measured,
       evidenceRefs,
       error: excerpt(null, errorMessage(error)),
     });
@@ -580,6 +613,12 @@ function logDryRun(
     ];
     log(`${trial.trial_id}\t${trial.arm_id}\t${trial.task_id}\t${JSON.stringify(argv)}`);
   }
+}
+
+function budgetStopAdvice(unknownUsage: boolean): string {
+  return unknownUsage
+    ? "A retained trial has no measured usage, so this budget cannot be checked and no flag lifts it; start a fresh --output directory."
+    : "The budget is part of the preregistered design; the remaining slots stay missing.";
 }
 
 /** Source directory the runner materializes for a trial; undefined for a cloned Git repository. */
@@ -754,6 +793,8 @@ export async function runExperiment(
         : started + Math.max(0, budgets.max_wall_clock_seconds * 1000 - elapsed);
     let doctored = false;
     let infrastructureFailures = 0;
+    // A broken arm must trip the breaker although the other arm's trials keep succeeding.
+    const armFailures = new Map<string, number>();
     for (const trial of trials) {
       const recordPath = join(outputDir, "trials", `${trial.trial_id}.json`);
       const existing = retained.get(trial.trial_id);
@@ -776,7 +817,7 @@ export async function runExperiment(
         summary.stop_reason = unknownElapsed
           ? "unknown-wall-clock-usage"
           : "max-wall-clock-seconds";
-        log(`budget: ${summary.stop_reason}; stopping`);
+        log(`budget: ${summary.stop_reason}; stopping. ${budgetStopAdvice(unknownElapsed)}`);
         break;
       }
       if (
@@ -784,7 +825,7 @@ export async function runExperiment(
         (unknownCost || cost >= budgets.max_estimated_cost)
       ) {
         summary.stop_reason = unknownCost ? "unknown-cost-usage" : "max-estimated-cost";
-        log(`budget: ${summary.stop_reason}; stopping`);
+        log(`budget: ${summary.stop_reason}; stopping. ${budgetStopAdvice(unknownCost)}`);
         break;
       }
       if (!doctored && options.doctor) {
@@ -874,11 +915,19 @@ export async function runExperiment(
         summary.stop_reason = context.stopReason;
         break;
       }
-      infrastructureFailures = record.status === "launch-failed" ? infrastructureFailures + 1 : 0;
-      if (infrastructureFailures >= MAX_CONSECUTIVE_INFRASTRUCTURE_FAILURES) {
+      const failed = record.status === "launch-failed";
+      infrastructureFailures = failed ? infrastructureFailures + 1 : 0;
+      const ofArm = failed ? (armFailures.get(trial.arm_id) ?? 0) + 1 : 0;
+      armFailures.set(trial.arm_id, ofArm);
+      const consecutive = Math.max(infrastructureFailures, ofArm);
+      if (consecutive >= MAX_CONSECUTIVE_INFRASTRUCTURE_FAILURES) {
         summary.stop_reason = "consecutive-infrastructure-failures";
+        const next =
+          budgets.max_estimated_cost === undefined
+            ? "re-run into a fresh --output directory, or the same directory to continue with the remaining slots"
+            : "re-run into a fresh --output directory (the cost budget cannot continue past a trial with unknown cost)";
         log(
-          `${infrastructureFailures} consecutive infrastructure failures (launch-failed); stopping. Retained launch-failed records are never re-run. Fix the provider, model or authentication, then re-run into a fresh --output directory, or the same directory to continue with the remaining slots. Written records are kept.`,
+          `${consecutive} consecutive infrastructure failures (launch-failed${ofArm > infrastructureFailures ? ` in arm ${trial.arm_id}` : ""}); stopping. Retained launch-failed records are never re-run. Fix the arm configuration, provider, model or authentication, then ${next}. Written records are kept.`,
         );
         break;
       }

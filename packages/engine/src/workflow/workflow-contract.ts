@@ -858,7 +858,25 @@ function assertUpstreamContextEdges(workflow: WorkflowShape): void {
   }
 }
 
+/** A bounded loop repeats only when a gate inside it fails, so a loop-back from elsewhere is dead. */
+function assertLoopBackSources(workflow: WorkflowShape): void {
+  const kinds = new Map(workflow.nodes.map(({ id, kind }) => [id, kind]));
+  for (const loop of workflow.nodes) {
+    if (loop.kind !== "loop" || loop.loop?.mode === "until-dry") continue;
+    for (const edge of workflow.edges)
+      if (
+        edge.type === "loop-back" &&
+        loop.loop?.members?.includes(edge.from) &&
+        kinds.get(edge.from) !== "gate"
+      )
+        throw contractError(
+          `loop-back ${edge.from} -> ${edge.to} never runs: a bounded loop repeats only from a gate that is a member of ${loop.id}`,
+        );
+  }
+}
+
 function assertAuthoringRules(workflow: WorkflowShape): void {
+  assertLoopBackSources(workflow);
   assertOwnershipPlans(workflow);
   assertMarkerPlacement(workflow);
   assertFindingContracts(workflow);

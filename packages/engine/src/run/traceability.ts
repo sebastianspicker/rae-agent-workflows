@@ -260,6 +260,7 @@ export function evaluateMustTraceability({
   planRef,
   driftRef,
   designRef,
+  root: workspaceRoot = getRepoRoot(),
 }: {
   phase: string;
   enforce: boolean;
@@ -267,8 +268,8 @@ export function evaluateMustTraceability({
   planRef: string;
   driftRef?: string | null;
   designRef?: string | null;
+  root?: string;
 }): MustTraceabilityResult {
-  const workspaceRoot = getRepoRoot();
   const artifacts = loadTraceabilityArtifacts(
     { briefRef, planRef, driftRef, designRef },
     workspaceRoot,

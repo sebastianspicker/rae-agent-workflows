@@ -44,7 +44,13 @@ the copied payload. The install records the build platform and architecture in
 re-run bootstrap there. `--force` checks the build inputs first, then replaces
 only the installed payload (`dist`, `node_modules`, `package.json`, the receipt
 and the embedded documents); `prd.json`, `.runtime/`, reports and an existing
-`learnings.md` are kept.
+`learnings.md` are kept. A changed `INSTRUCTIONS.md` is kept as
+`INSTRUCTIONS.md.bak`; `--force` refuses if that file holds another version, or
+while a run holds the lock. The install gets a `.gitignore` for its payload and
+local state unless one exists.
+
+`node dist/src/helper-cli.js archive` accepts `--repo-root` to resolve
+`defaults.report_dir`; an embedded install uses its repository by default.
 
 ## Usage
 
@@ -71,11 +77,18 @@ node dist/src/cli.js --status
 node dist/src/cli.js --list-stories
 ```
 
+These commands and `--export-state` create no runtime files and write no logs.
+Commands that change state (`--import-state`, `--reset-story`,
+`--retry-failed`) take the run lock and recover a pending fixing transaction
+first. `--doctor` and `--discard-transaction` also work when `prd.json` is
+missing or invalid.
+
 `--check` and `--validate-config` probe the PRD, the Node version and the
 native fs bridge; `--check` also resolves `codex` with the runner's resolver and
 exits non-zero, naming the failed check, when it is missing or unsafe
-(`--validate-config` only reports it). `--doctor` reports the real fs bridge
-status.
+(`--validate-config` only reports it); it also names a pending fixing
+transaction. `--doctor` reports the real fs bridge status, the pending
+transaction and the containment sentinel.
 
 `--dry-run [N]` previews up to N open stories (report paths only) without
 invoking Codex, archiving, switching branches, or recovering transactions. It
@@ -97,11 +110,16 @@ node dist/src/cli.js --discard-transaction <journal-id> [--force]
 node dist/src/cli.js --aggregate-reports
 ```
 
-Run `node dist/src/cli.js --help` for the complete command syntax.
+Run `node dist/src/cli.js --help` for the complete command syntax. Value flags
+accept `--flag value` and `--flag=value`; only one action is allowed per run.
 
 The process exit codes are stable: `0` success, `1` configuration or general
 failure, `2` invalid PRD or state input, `3` scope or confinement failure, `4`
 provider failure, `5` lock failure, and `6` security-preflight failure.
+
+A failed story names the provider's status. Ralph's own values are `41` (report
+has no `## External References` section), `42` (no source link), `43` (no ISO
+access date), `44` (no report), `124` (deadline) and `125` (output limit).
 
 ## Contracts
 
@@ -110,7 +128,14 @@ provider failure, `5` lock failure, and `6` security-preflight failure.
 - Exactly one `Created <path>.md ...` acceptance criterion selects the report
   path.
 - The report path is validated before directory creation and again before
-  replacement.
+  replacement. Two stories cannot share a report path, compared without case,
+  and `<report_dir>/summary.md` is reserved.
+- Scope patterns support `*`, `**` and `?`. Brackets are ordinary characters, so
+  `app/[id]/**` matches the directory `app/[id]`. Braces and a trailing slash are
+  rejected; use separate patterns, and `dir/**` for a directory.
+- Before each status write Ralph reads `prd.json` again and changes only that
+  story's status fields, so other edits made during a run are kept. It writes
+  nothing if the story itself was changed or removed.
 - Strict mode requires the path to remain under `defaults.report_dir`.
 - `INSTRUCTIONS.md` supplies the task rules used for every story.
 - Optional `learnings.md` updates can be required after successful fixing
@@ -119,10 +144,14 @@ provider failure, `5` lock failure, and `6` security-preflight failure.
   and (when required) `learnings.md`. Every other path inside the Ralph package
   (`prd.json`, `INSTRUCTIONS.md`, `prd.schema.json`, `dist/`, `node_modules/`) is
   never writable, whatever the scope says.
+- New untracked paths outside the scope that a `.gitignore` covers, such as test
+  caches, are left out of the result and named in a warning. Changes to ignored
+  files that existed before still fail the story, and so does everything outside
+  the scope when Git cannot be asked. Hard-linked files stay unsupported.
 - A fixed denylist applies at any depth, independent of story scope:
   `.github/`, `.claude/`, `.codex/`, `.husky/`, `.git/`, `AGENTS.md`,
-  `CLAUDE.md`, `.gitignore`, `.gitattributes`, `package.json` and dependency
-  lockfiles. Only the story's own report path is exempt.
+  `CLAUDE.md`, `.gitignore`, `.gitattributes`, `.gitmodules`, `package.json` and
+  dependency lockfiles. Only the story's own report path is exempt.
 - Promoted symlinks must be relative and resolve inside the repository.
 - Story titles, scope patterns and step titles must be single lines. The prompt
   puts `INSTRUCTIONS.md` and the mode guardrails first and passes the story as a
@@ -159,13 +188,16 @@ Execution:
   `defaults.model_default` in `prd.json`
 - `RALPH_REASONING_EFFORT`: reasoning setting; overrides
   `defaults.reasoning_effort_default`, which falls back to `high` when omitted
-- `RALPH_TIMEOUT_SECONDS`: positive per-story deadline; default `900`
+- `RALPH_TIMEOUT_SECONDS`: deadline for each attempt, 1 to 2147483; default
+  `900`
 - `RALPH_MAX_ATTEMPTS_PER_STORY`: transient-failure attempt count; default `1`
-- `RALPH_SKIP_AFTER_FAILURES`: persistent-failure threshold; default `0`
+- `RALPH_SKIP_AFTER_FAILURES`: skip a story after this many failed runs,
+  including runs rejected for scope; default `0` (never)
 - `RALPH_SEARCH_ENABLED_BY_DEFAULT`: enable search; default `false`
 - `RALPH_REQUIRE_EXTERNAL_REFERENCES_ON_SEARCH`: require an External References
   section when search is enabled; default `true`
-- `RALPH_MODEL_PREFLIGHT`: run a lightweight provider check; default `false`
+- `RALPH_MODEL_PREFLIGHT`: run a lightweight provider check in an empty
+  temporary directory with a read-only sandbox; default `false`
 
 Safety and state:
 
@@ -197,7 +229,9 @@ Safety and state:
 
 Output:
 
-- `RALPH_CAPTURE_TOOL_OUTPUT`: persist redacted provider output; default `false`
+- `RALPH_CAPTURE_TOOL_OUTPUT`: persist redacted provider output; default
+  `false`. When it is off, a failed attempt logs the exit code and a short
+  redacted excerpt of stderr.
 - `RALPH_VERBOSITY`: `normal`, `quiet`, or `verbose`
 - `RALPH_OUTPUT_FORMAT`: `text` or `json`
 - `RALPH_STATUS_FORMAT`: `full`, `compact`, or `json`
@@ -211,7 +245,15 @@ Boolean settings accept `true` or `false`. Use `--json`, `--status-format`, and
 Fixing mode creates an external writable workspace and a separate immutable
 baseline. Private identity, journal, quarantine, and recovery data remain under
 `RALPH_TRANSACTION_METADATA_ROOT`, outside provider-writable workspace and
-temporary roots.
+temporary roots. The fixing sandbox also excludes `/tmp` and `$TMPDIR` from the
+provider's writable roots. A provider check that needs a temporary directory
+may therefore fail. The provider runs with `PYTHONDONTWRITEBYTECODE=1`, and the
+suggested pytest command disables its cache, so that check runs do not create
+files outside the story's scope.
+
+The copy is taken into the baseline store first and the workspace is filled from
+it. A file that changes while it is copied is copied again; if it keeps
+changing, the run stops and names it. A retry starts from a new workspace.
 
 On success, Ralph stages the desired entries. Existing entries are moved to a
 journaled quarantine with a native no-clobber rename, checked against the
@@ -223,7 +265,7 @@ preserved.
 
 Recovery validates the repository and runtime identities before applying the
 same journaled protocol. Multi-path promotion is recoverable but is not
-globally atomic. macOS and Linux provide the required native no-clobber
+globally atomic. `prd.json` is promoted last. macOS and Linux provide the required native no-clobber
 primitive; other platforms fail closed. Hard links, special files, nested
 repositories, and submodules are rejected.
 
@@ -234,10 +276,10 @@ repositories, and submodules are rejected.
 - `.runtime/.run.lock`: single-run lock (PID, host name, process start time; a
   lock from another host is never reclaimed automatically, a recycled PID is
   detected by its start time, and PID 0 or 1 is treated as PID-less)
-- `.runtime/.fixing-quarantine/`: package-local failure evidence
+- `.runtime/.fixing-quarantine/`: live entries moved aside during promotion
 - `progress.log.md`: optional local completion log
 - `~/.local/state/ralph-fs-transactions/`: default private fixing journals,
-  pointers, quarantines, and immutable baselines
+  pointers, and immutable baselines
 
 These files are local state and must not be committed.
 
@@ -256,6 +298,7 @@ PRDs require valid UTF-8. Hidden control and bidirectional characters are
 rejected in decoded JSON strings, including characters written as JSON escapes.
 SIGINT and SIGTERM use the same awaited cleanup before releasing the run lock;
 they stop retries and story promotion, then exit with status `130` or `143`.
+SIGHUP does the same with status `129`.
 
 ## Verification
 
@@ -278,18 +321,21 @@ npm --prefix ../.. run verify -- --skip-install
 - If a fixing run stops during promotion, the next run recovers the journaled
   transaction automatically. If recovery reports a conflict with concurrent live
   changes, or a provider stopped with uncertain containment (automatic cleanup
-  is then refused), find the journal id with `--doctor` or in the recovery
+  is then refused, also while the recorded provider process group still runs),
+  find the journal id with `--doctor` or in the recovery
   error, inspect the evidence paths, then run
   `--discard-transaction <journal-id>`. It moves the mirror, external quarantine
   and journal (journal first) under `<state dir>/discarded/` and removes the
   pointer; pieces that are already missing (for example a mirror reaped by the
   OS) are skipped and reported, so the command can be repeated safely. If the
   journal could not be marked uncertain, `<state dir>/containment-uncertain`
-  blocks automatic recovery until the discard clears it.
+  blocks automatic recovery until `--discard-transaction <id> --force` clears it.
   It is refused once promotion has started unless `--force` is added; with
   `--force`, sibling backups stay where they are in the live tree and Ralph
   prints every live path that may be half-promoted. Ralph never restores live
-  files during a discard.
+  files during a discard. With `--force` it also goes on when the stored baseline
+  copy is damaged or a parent folder was replaced; backups in a replaced folder
+  are then not listed, only the path that was being changed.
 - If a transaction pointer references a missing journal, Ralph warns and keeps
   the pointer; remove it with `--discard-transaction <journal-id> --force`.
 - If provider output is needed for diagnosis, enable

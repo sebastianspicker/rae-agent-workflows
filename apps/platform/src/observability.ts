@@ -14,15 +14,19 @@ export function traceparent(value: unknown) {
  * platform's own rules for headers, signatures, file URLs and UNC paths.
  */
 export function redactText(value: string) {
-  return redact(value)
-    .replace(/(bearer\s+|token=|authorization:|x-amz-signature=)[^\s,&]+/gi, "$1[redacted]")
-    .replace(
-      /\b((?:password|passwd|secret|api[_-]?key|credential)s?\s*=\s*|x-api-key:\s*)[^\s,&;]+/gi,
-      "$1[redacted]",
-    )
-    .replace(/\bfile:\/\/[^\s"'`),;]+/gi, "[path]")
-    .replace(/\\\\[^\s\\"'`),;]+(?:\\[^\s\\"'`),;]+)*/g, "[path]")
-    .replace(/((?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}:\/\/)[^@\s/]+@/gi, "$1[redacted]@");
+  return (
+    redact(value)
+      .replace(/(bearer\s+|token=|x-amz-signature=)[^\s,&]+/gi, "$1[redacted]")
+      // Header values hold spaces and separators, so the rest of the line goes.
+      .replace(/((?:authorization|cookie):[ \t]*)[^\r\n]+/gi, "$1[redacted]")
+      .replace(
+        /\b((?:password|passwd|secret|api[_-]?key|credential)s?\s*=\s*|x-api-key:\s*)[^\s,&;]+/gi,
+        "$1[redacted]",
+      )
+      .replace(/\bfile:\/\/[^\s"'`),;]+/gi, "[path]")
+      .replace(/\\\\[^\s\\"'`),;]+(?:\\[^\s\\"'`),;]+)*/g, "[path]")
+      .replace(/((?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}:\/\/)[^@\s/]+@/gi, "$1[redacted]@")
+  );
 }
 
 export function createLogger(base: Record<string, unknown> = {}) {
@@ -46,6 +50,7 @@ const SNAPSHOT_GAUGES = [
   "queueDepth",
   "activeWaits",
   "workerFreshnessSeconds",
+  "staleWorkerQueueDepth",
   "activeEventStreams",
   "poolTotal",
   "poolIdle",
@@ -63,6 +68,7 @@ export class Metrics {
   queueDepth = 0;
   activeWaits = 0;
   workerFreshnessSeconds = 0;
+  staleWorkerQueueDepth = 0;
   activeEventStreams = 0;
   poolTotal = 0;
   poolIdle = 0;
@@ -128,6 +134,7 @@ export class Metrics {
       `rae_platform_queue_depth ${this.queueDepth}`,
       `rae_platform_active_waits ${this.activeWaits}`,
       `rae_platform_worker_freshness_seconds ${this.workerFreshnessSeconds}`,
+      `rae_platform_stale_worker_queue_depth ${this.staleWorkerQueueDepth}`,
       `rae_platform_active_event_streams ${this.activeEventStreams}`,
       `rae_platform_db_pool_total ${this.poolTotal}`,
       `rae_platform_db_pool_idle ${this.poolIdle}`,

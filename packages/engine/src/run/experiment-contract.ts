@@ -12,7 +12,9 @@ import {
 } from "@rae/contracts";
 import { repositoryRoot } from "../primitives/installation-paths.js";
 import { isWithinRoot } from "../primitives/paths.js";
-import { canonicalJson } from "../workflow/workflow-contract.js";
+import { loadExecutionProfile } from "../workflow/execution-profile.js";
+import { canonicalJson, loadWorkflow } from "../workflow/workflow-contract.js";
+import { loadAutonomousPolicy } from "./autonomous-policy.js";
 
 const MAX_CONTRACT_BYTES = 1024 * 1024;
 
@@ -235,6 +237,24 @@ function assertArmFile(root: string, armId: string, field: string, pathValue: st
     );
 }
 
+/** Loads an arm file with the loader `agent run` uses, so that no trial is spent on a bad one. */
+function assertArmContract(
+  root: string,
+  armId: string,
+  field: string,
+  pathValue: string,
+  load: (path: string) => unknown,
+): void {
+  assertArmFile(root, armId, field, pathValue);
+  try {
+    load(resolve(root, pathValue));
+  } catch (error) {
+    throw experimentError(
+      `arm ${armId} ${field} cannot be loaded: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
 function validateArms(experiment: ExperimentsExperimentV1, root: string): void {
   const armIds = experiment.arms.map((arm) => arm.arm_id);
   assertUnique(armIds, "arm_id", experimentError);
@@ -246,10 +266,13 @@ function validateArms(experiment: ExperimentsExperimentV1, root: string): void {
   if (treatment === control)
     throw experimentError("hypothesis.treatment_arm and control_arm must differ");
   for (const arm of experiment.arms) {
-    if (arm.run.workflow) assertArmFile(root, arm.arm_id, "workflow", arm.run.workflow);
-    if (arm.run.execution_profile)
-      assertArmFile(root, arm.arm_id, "execution_profile", arm.run.execution_profile);
-    if (arm.run.policy) assertArmFile(root, arm.arm_id, "policy", arm.run.policy);
+    const { workflow, execution_profile: profile, policy } = arm.run;
+    if (workflow) assertArmContract(root, arm.arm_id, "workflow", workflow, loadWorkflow);
+    if (profile)
+      assertArmContract(root, arm.arm_id, "execution_profile", profile, loadExecutionProfile);
+    if (policy) assertArmContract(root, arm.arm_id, "policy", policy, loadAutonomousPolicy);
+    if (arm.run.agent_args?.includes(""))
+      throw experimentError(`arm ${arm.arm_id} agent_args must not contain an empty string`);
     if (arm.run.provider === "command") {
       if (arm.run.allow_unsafe_command_provider !== true)
         throw experimentError(

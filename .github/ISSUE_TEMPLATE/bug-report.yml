@@ -25,7 +25,7 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: OS, GNU Bash, Python, Node.js, and relevant tool versions.
+      description: OS, Node.js, npm, and the version of the provider CLI in use.
     validations:
       required: true
   - type: textarea

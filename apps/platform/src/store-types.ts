@@ -35,6 +35,15 @@ export interface RunView {
   createdAt: string | Date;
   updatedAt: string | Date;
   cancelledAt?: string | Date | null;
+  nodes?: RunNodeView[];
+  pinnedWorkerId?: string | null;
+  repositoryDigest?: string | null;
+  worktreeDigest?: string | null;
+}
+export interface RunNodeView {
+  id: string;
+  key: string;
+  state: NodeState;
 }
 export interface MemoryRun extends RunView {
   revision: RunRevision;
@@ -193,6 +202,7 @@ export interface PgPool extends PgQuery {
   connect(): Promise<PgClient>;
   end(): Promise<void>;
   on?(event: "error", listener: (error: Error) => void): unknown;
+  on?(event: "connect", listener: (client: PgClient) => void): unknown;
   readonly totalCount?: number;
   readonly idleCount?: number;
   readonly waitingCount?: number;

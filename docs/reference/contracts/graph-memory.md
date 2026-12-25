@@ -75,11 +75,24 @@ Python imports are parsed with the required Python runtime's standard `ast`
 module. Unsupported languages retain file and exact-reference relationships.
 The projector does not infer authoritative symbol, call, or data-flow edges.
 
+A repository-only build takes the source of its repository and snapshot records
+from the `HEAD` tree (`git:<tree>`), so it does not depend on any particular
+file.
+
+Artifacts may repeat a record. The projector keeps the first copy of each
+record version and numbers repeated test case names. A task or test may cite a
+requirement by its ID or trace ID; a citation that matches neither is listed on
+the citing record as `unknown_requirement_ids` instead of becoming an edge.
+Only a command that exited with status 0 can verify a test case. Gate record IDs
+include the run ID.
+
 Builds fail closed for orphan edges, duplicate IDs, unresolved sources, digest
 mismatches, invalid validity intervals, cross-repository records, malformed
 JSONL, or configured size bounds. Completed-run projections additionally
-require every MUST requirement to reach a plan task, test case, captured
-command, and gate decision.
+require every MUST requirement to be covered by a plan task and by a test case
+that verifies the requirement or that task, and the run to contain a command
+that passed and a gate decision. Plans do not name the command of a test case, so
+this check does not prove which command ran which test.
 
 ## Retrieval
 
@@ -102,9 +115,40 @@ outcomes and quarantines model-proposed candidates after run completion.
 
 Changed facts are superseded rather than overwritten. Retrieval excludes
 rejected, superseded, invalidated, stale, conflicting, and cross-repository
-facts. Promotion requires a candidate ID, actor, rationale, and a safe
-repository-relative corroborating source. Rejection preserves the candidate
-and decision.
+facts. Two current versions of one logical ID conflict, and neither is returned
+until one is rejected. This also applies when one candidate was promoted with
+two different corroborating sources.
+
+Promotion requires a candidate ID, actor, rationale, and a safe
+repository-relative corroborating source. Rejection takes a candidate ID or a
+fact ID. Rejecting a candidate also rejects every fact promoted from it.
+Rejection preserves the candidate and decision, and it is permanent for that
+fact version: promoting again with an unchanged corroborating source does not
+restore it.
+
+A promoted fact cites a repository file. Its digest is checked against the
+current checkout on each retrieval, so a different worktree can hide the fact
+without invalidating it for the others. Only facts backed by memory's own
+`memory:` sources are recorded as invalidated.
+
+A memory write waits up to about five seconds for another writer to release the
+lock before it fails.
+
+### Stores written by earlier versions
+
+- Gate facts were stored as `GateDecision:<phase>-gate`, shared by all runs.
+  Those records stay readable, and the ones not superseded stay retrievable next
+  to the new `GateDecision:<run-id>:<phase>-gate` records. Reject them by fact ID
+  if they are no longer wanted. Supersession decisions already recorded between
+  runs are kept. To import a run's gate facts under the new IDs, run
+  `graph build --run-id <id>` and then `graph memory rebuild`.
+- A rejection recorded against a candidate did not withdraw the facts promoted
+  from it, and it still does not. Run `graph memory reject` again for that
+  candidate.
+- An invalidation already recorded for a promoted fact stays in force until the
+  candidate is promoted again.
+- Promoted facts that conflict with each other are no longer returned.
+- Source files left under `sources/` that no record cites are not removed.
 
 Memory does not broaden plan ownership, provider access, mutation scope, or
 publication authority.

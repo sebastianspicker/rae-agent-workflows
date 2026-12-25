@@ -17,6 +17,7 @@ sandbox:
 capabilities:
   - validate
   - gate-check
+# Declared for the manifest contract; RAE does not enforce these limits.
 limits:
   timeout_ms: 30000
   max_output_kb: 256

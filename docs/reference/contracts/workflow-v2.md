@@ -77,7 +77,7 @@ kinds are deterministic and call no model.
 | `agent` | 2.0 | One provider invocation with a fresh session. `read` agents must not change the repository; `write` agents may change only plan-owned paths. |
 | `map` | 2.1 | One agent instance per item selected by `map.source_pointer`, keyed by `map.stable_key_pointer`, at most `map.max_items` (32). |
 | `transform` | 2.1 | An allowlisted data operation: `select`, `flatten`, `deduplicate`, `sort`, `limit`, `group`, or `cartesian`. |
-| `join` | 2.0 | Collects inputs; the join rule differs by schema version (see [Join rules](#join-rules)). `quorum` (2.1) requires `quorum.threshold` inputs, optionally per group. A join needs at least two inputs. |
+| `join` | 2.0 | Collects inputs; the join rule differs by schema version (see [Join rules](#join-rules)). `quorum` (2.1) requires `quorum.threshold` passing inputs, optionally per group. A join needs at least two inputs. |
 | `gate` | 2.0 | Evaluates its inputs; see [Gate evaluation](#gate-evaluation). |
 | `checkpoint` | 2.0 | Pauses for a human decision when the run's checkpoint policy requires it. |
 | `loop` | 2.0 | Declares a bounded loop over `loop.members`; see [Loops](#loops). |
@@ -101,6 +101,36 @@ like any other node whose inputs are all unmatched.
 In 2.1, `failure_handling` on a map or join selects `fail-workflow` (default)
 or `collect`, with optional `max_failures` and `minimum_successes`.
 
+A `quorum` join (2.1) also waits until every predecessor has settled, even when
+the threshold is reached earlier, because a slower reviewer can still report a
+blocking finding. It fails early only when the threshold can no longer be
+reached.
+
+### Failures and verdicts
+
+A node that throws (a timeout, a crash, an invalid payload) gave no verdict. It
+is retried up to `max_attempts_per_node`, and `collect` or a threshold join may
+tolerate it. A node that finishes with a status other than `passed` gave its
+verdict: it is not asked again, and its blocking findings reach the join and the
+gate even where its failure is tolerated. A transform passes on the findings of
+its inputs.
+
+Two failures are never retried. When a node breaks a workspace guard, for example
+a read-only node that changed a file, the run ends and names the change, also when
+the attempt itself failed. It resumes only after the change has been undone; the
+record of the breach then moves to `workflow/resolved-guards/` in the run
+directory. A changed or removed ignored file cannot be restored to its recorded
+state, so that case needs a new run. When a provider process may still be running,
+the run ends, and only a later resume may start another attempt.
+
+In 2.1 and 2.2, an outgoing edge with condition `failure` or `blocking-findings`
+handles the failure of its source node, so the run continues along that edge.
+Blocking findings still reach every gate that the source leads to. In 2.2, a gate
+with a failed predecessor that no edge handles never starts, and the run ends.
+
+Nodes after a bounded loop receive the results of its last round only. A map that
+receives no items ends the run with a message that names the map.
+
 ## Markers
 
 Three boolean markers carry safety meaning. Authoring mode enforces where they
@@ -113,7 +143,9 @@ paths. Its `payload_contract` must require `file_ownership` (authoring). Every
 writer must be dominated by an ownership-plan node, and writer changes outside
 the plan fail. The plan may also carry `verification_commands` (the default
 workflow requires it): a Codex writer fails unless its provider-reported command
-evidence has an exit-0, workspace-root entry for each. The engine does not run
+evidence has an exit-0, workspace-root entry for each. A command that reads like a
+credential, such as `npm run secret:scan`, is rejected in the plan, because
+redacted evidence could not prove it. The engine does not run
 them. A plan without the field enforces no extra commands. A writer's own
 blocking findings do not fail it; the default workflow routes them to `diagnose`
 over a `context` edge, and the run report lists them.
@@ -280,6 +312,7 @@ cannot make progress".
 ### `until-dry` loops (2.1)
 
 A loop with `mode: "until-dry"` repeats discovery until no new items appear.
+A resumed run replays the finished rounds and continues in the open one.
 It requires `source_pointer` and `stable_key_pointer`. After each round the
 scheduler deduplicates the items at `source_pointer` by their stable key
 against all keys seen so far. A round with no fresh keys is dry and ends the
@@ -298,7 +331,7 @@ override the workflow value within the same ranges.
 | `max_concurrency` | 1 to 4 concurrent readers | 2.0 |
 | `max_repair_rounds` | 0 to 5; read by bounded loops | 2.0 |
 | `max_attempts_per_node` | 1 to 3 | 2.0 |
-| `max_dynamic_instances` | 1 to 128 map instances | 2.1 |
+| `max_dynamic_instances` | 1 to 128 node instances; every node counts, not only maps, and so does every attempt | 2.1 |
 | `max_pipeline_depth` | 1 to 4; bounds stream chains at validation | 2.1 |
 | `max_map_items` | 1 to 32 | 2.1 |
 | `max_wall_clock_seconds` | integer, at least 60; run-level | 2.0 and 2.1 |
@@ -311,7 +344,7 @@ The two run-level budgets are optional and additive; the default workflow sets
   resumed run starts a new clock. It is exceeded when more than the budgeted
   seconds have elapsed.
 - A provider attempt is one invocation of an `agent` or `map` node, including
-  retries. Attempts recorded in resumed envelopes count. Joins, gates,
+  retries. Attempts of earlier passes count, failed ones included. Joins, gates,
   checkpoints, loops, and transforms use none. The budget stops further
   provider launches once that many attempts have started.
 

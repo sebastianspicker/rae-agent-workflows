@@ -200,17 +200,72 @@ function sameIdentity(leftFd: number, rightFd: number): boolean {
   return left.dev === right.dev && left.ino === right.ino;
 }
 
-function removeLock(stateFd: number, expectedFd: number): void {
-  const current = openDirectoryAt(stateFd, LOCK_NAME);
+/** Whether the recorded holder still runs; `foreign` when it cannot be checked from this host. */
+function holderState(lockFd: number, pid: number): "running" | "gone" | "foreign" {
+  let marker: unknown;
+  try {
+    const text = readFileAt(lockFd, HOST_NAME).trim();
+    // A missing, empty or unparsable host file falls back to the PID check, never to "stale".
+    if (text) marker = JSON.parse(text);
+  } catch (error) {
+    if (errorCode(error) !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
+  }
+  if (foreignHost(marker)) return "foreign";
+  // A recycled PID has a different start time than the process that took the lock.
+  if (recycledPid(marker, processStart(pid))) return "gone";
+  try {
+    process.kill(pid, 0);
+    return "running";
+  } catch (error) {
+    return errorCode(error) === "EPERM" ? "running" : "gone";
+  }
+}
+
+/**
+ * Takes a stale lock out of the way under a unique name before removing it, so that a second
+ * reclaimer can never remove the lock the first one has just created.
+ */
+function reclaimLock(stateFd: number, expectedFd: number): void {
+  const claimed = Buffer.from(`.run.lock.stale-${randomUUID()}`);
+  try {
+    // Checked once more right before the rename, which cannot name the directory it expects.
+    const found = openDirectoryAt(stateFd, LOCK_NAME);
+    try {
+      if (!sameIdentity(found, expectedFd))
+        throw new RalphError("Ralph lock changed while being reclaimed", EXIT.lock);
+    } finally {
+      closeSync(found);
+    }
+    renameAt(stateFd, LOCK_NAME, stateFd, claimed, false);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return;
+    throw error;
+  }
+  const current = openDirectoryAt(stateFd, claimed);
+  let same: boolean;
+  try {
+    same = sameIdentity(current, expectedFd);
+  } finally {
+    closeSync(current);
+  }
+  if (!same) {
+    renameAt(stateFd, claimed, stateFd, LOCK_NAME, true);
+    throw new RalphError("Ralph lock changed while being reclaimed", EXIT.lock);
+  }
+  removeLock(stateFd, expectedFd, claimed);
+}
+
+function removeLock(stateFd: number, expectedFd: number, name = LOCK_NAME): void {
+  const current = openDirectoryAt(stateFd, name);
   try {
     if (!sameIdentity(current, expectedFd))
       throw new RalphError("Ralph lock changed while being reclaimed", EXIT.lock);
-    for (const name of readDirectory(current)) unlinkAt(current, name, false);
+    for (const entry of readDirectory(current)) unlinkAt(current, entry, false);
     fsyncSync(current);
   } finally {
     closeSync(current);
   }
-  unlinkAt(stateFd, LOCK_NAME, true);
+  unlinkAt(stateFd, name, true);
   fsyncSync(stateFd);
 }
 
@@ -248,7 +303,7 @@ export class RunLock {
               `Another Ralph run is active (lock: ${this.stateDirectory}/.run.lock)`,
               EXIT.lock,
             );
-          removeLock(stateFd, existing);
+          reclaimLock(stateFd, existing);
         } finally {
           closeSync(existing);
         }
@@ -292,28 +347,13 @@ export class RunLock {
       if (errorCode(error) !== "ENOENT") throw error;
     }
     if (pid !== undefined) {
-      let marker: unknown;
-      try {
-        const text = readFileAt(lockFd, HOST_NAME).trim();
-        // A missing, empty or unparsable host file falls back to the PID check, never to "stale".
-        if (text) marker = JSON.parse(text);
-      } catch (error) {
-        if (errorCode(error) !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
-      }
-      if (foreignHost(marker))
+      const holder = holderState(lockFd, pid);
+      if (holder === "foreign")
         throw new RalphError(
           `Ralph lock held from another host; remove it manually (${this.stateDirectory}/.run.lock)`,
           EXIT.lock,
         );
-      // A recycled PID has a different start time than the process that took the lock.
-      if (recycledPid(marker, processStart(pid))) return true;
-      try {
-        process.kill(pid, 0);
-        return false;
-      } catch (error) {
-        if (errorCode(error) === "EPERM") return false;
-      }
-      return true;
+      return holder === "gone";
     }
     const age = (Date.now() - fstatSync(lockFd).mtimeMs) / 1000;
     return age >= this.staleNoPidSeconds;
@@ -342,6 +382,8 @@ export function lockState(paths: RuntimePaths): {
   held: boolean;
   status: string;
   pid: number | null;
+  /** The recorded holder no longer runs; the next run reclaims the lock. */
+  stale?: true;
 } {
   let stateFd: number | undefined;
   let lockFd: number | undefined;
@@ -354,6 +396,8 @@ export function lockState(paths: RuntimePaths): {
     } catch (error) {
       if (errorCode(error) !== "ENOENT") throw error;
     }
+    if (pid !== null && holderState(lockFd, pid) === "gone")
+      return { held: false, status: `stale (pid=${pid})`, pid, stale: true };
     return { held: true, status: `held (pid=${pid ?? "?"})`, pid };
   } catch (error) {
     if (errorCode(error) === "ENOENT") return { held: false, status: "not held", pid: null };

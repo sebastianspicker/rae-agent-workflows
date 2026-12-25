@@ -28,6 +28,8 @@ interface MemoryPaths {
   sources: string;
   lock: string;
 }
+/** Source files waiting to be written, keyed by digest. */
+type PendingSources = Map<string, string>;
 interface MemoryContextPaths extends MemoryPaths {
   projectRoot: string;
 }
@@ -67,7 +69,7 @@ function memoryPaths(projectRoot: string): MemoryPaths {
   };
 }
 
-function memoryRecord(node: GraphGraphNode, paths: MemoryPaths): MemoryNode {
+function memoryRecord(node: GraphGraphNode, sources: PendingSources): MemoryNode {
   const evidence = canonicalJson({
     logical_id: node.logical_id,
     kind: node.kind,
@@ -77,7 +79,7 @@ function memoryRecord(node: GraphGraphNode, paths: MemoryPaths): MemoryNode {
   });
   const sourceBody = `${evidence}\n`;
   const digest = sha256(sourceBody);
-  atomicWrite(resolve(paths.sources, `${digest}.json`), sourceBody);
+  sources.set(digest, sourceBody);
   return {
     ...node,
     graph_family: "memory",
@@ -103,10 +105,18 @@ function memorySourceCurrent(paths: MemoryContextPaths, item: MemoryNode): boole
   }
 }
 
+const LOCK_WAIT_MS = 5_000;
+const LOCK_RETRY_MS = 50;
+
 function withMemoryLock<T>(paths: MemoryPaths, operation: () => T): T {
   mkdirSync(paths.root, { recursive: true, mode: 0o700 });
   // The shared lock writes its owner record atomically, so a half-created lock never looks stale.
-  const lock = acquireExclusiveLock(paths.lock);
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  let lock = acquireExclusiveLock(paths.lock);
+  while (!lock && Date.now() < deadline) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, LOCK_RETRY_MS);
+    lock = acquireExclusiveLock(paths.lock);
+  }
   if (!lock) throw new Error("graph memory is locked by another process");
   try {
     return operation();
@@ -115,9 +125,9 @@ function withMemoryLock<T>(paths: MemoryPaths, operation: () => T): T {
   }
 }
 
-function appendJsonl(path: string, record: unknown): void {
+function appendJsonl(path: string, records: readonly unknown[]): void {
   const existing = existsSync(path) ? readFileSync(path, "utf8") : "";
-  atomicWrite(path, `${existing}${canonicalJson(record)}\n`);
+  atomicWrite(path, `${existing}${jsonl(records)}`);
 }
 
 export function recordRunMemory({
@@ -134,8 +144,9 @@ export function recordRunMemory({
       readJsonl<MemoryNode>(paths.candidates).map((item) => [item.version_id, item]),
     );
     const decisions = readJsonl<MemoryDecision>(paths.decisions);
-    importRunMemory(paths, runId, existing, candidates, decisions);
-    writeMemoryRecords(paths, existing, candidates, decisions);
+    const sources: PendingSources = new Map();
+    importRunMemory(paths, runId, existing, candidates, decisions, sources);
+    writeMemoryRecords(paths, existing, candidates, decisions, sources);
     return memoryStatus(projectRoot);
   });
 }
@@ -147,11 +158,12 @@ function importRunMemory(
   existing: MemoryNode[],
   candidates: Map<string, MemoryNode>,
   decisions: MemoryDecision[],
+  sources: PendingSources,
 ): void {
   validateCompletedMemoryRun(resolve(paths.projectRoot, ".pipeline", "runs", runId));
   const graph = loadGraph(paths.projectRoot, runId);
-  invalidateStaleFacts(paths, existing, decisions);
-  recordMemoryNodes(graph.nodes, paths.projectRoot, paths, existing, candidates, decisions);
+  invalidateStaleFacts(paths, existing, decisions, sources);
+  recordMemoryNodes(graph.nodes, paths.projectRoot, existing, candidates, decisions, sources);
 }
 
 function runCompleted(runDir: string): boolean {
@@ -172,9 +184,14 @@ function invalidateStaleFacts(
   paths: MemoryContextPaths,
   existing: MemoryNode[],
   decisions: MemoryDecision[],
+  sources: PendingSources,
 ): void {
   for (const prior of existing) {
+    // A fact citing a repository file may only be stale in this checkout, so retrieval checks it
+    // at read time and nothing permanent is recorded.
     if (
+      !prior.source_ref.startsWith("memory:") ||
+      sources.has(prior.source_digest) ||
       memorySourceCurrent(paths, prior) ||
       hasDecision(decisions, prior.version_id, "invalidated")
     )
@@ -197,21 +214,22 @@ function invalidateStaleFacts(
 function recordMemoryNodes(
   nodes: readonly GraphGraphNode[],
   projectRoot: string,
-  paths: MemoryContextPaths,
   existing: MemoryNode[],
   candidates: Map<string, MemoryNode>,
   decisions: MemoryDecision[],
+  sources: PendingSources,
 ): void {
   for (const node of nodes) {
+    const fact = memoryFact(node);
+    if (!fact && node.trust_class !== "model-proposed") continue;
     if (!sourceCurrent(projectRoot, node)) continue;
-    const storedNode = memoryRecord(node, paths);
-    if (memoryFact(storedNode)) recordMemoryFact(storedNode, existing, decisions);
-    else if (storedNode.trust_class === "model-proposed")
-      candidates.set(storedNode.version_id, { ...storedNode, trust_class: "untrusted" });
+    const storedNode = memoryRecord(node, sources);
+    if (fact) recordMemoryFact(storedNode, existing, decisions);
+    else candidates.set(storedNode.version_id, { ...storedNode, trust_class: "untrusted" });
   }
 }
 
-function memoryFact(node: MemoryNode): boolean {
+function memoryFact(node: GraphGraphNode): boolean {
   return (
     ["GateDecision", "CheckpointDecision", "CommandExecution", "ProjectSnapshot"].includes(
       node.kind,
@@ -224,15 +242,22 @@ function recordMemoryFact(
   existing: MemoryNode[],
   decisions: MemoryDecision[],
 ): void {
+  const index = existing.findIndex((item) => item.version_id === storedNode.version_id);
+  // Re-importing a stored version is not news and must not supersede anything.
+  if (index !== -1) {
+    existing[index] = storedNode;
+    return;
+  }
   for (const prior of existing) {
-    if (prior.logical_id !== storedNode.logical_id || prior.version_id === storedNode.version_id)
-      continue;
-    if (!hasDecision(decisions, prior.version_id, "superseded"))
+    if (prior.logical_id !== storedNode.logical_id) continue;
+    const reverse = supersededDecision(storedNode, prior).decision_id;
+    if (
+      !hasDecision(decisions, prior.version_id, "superseded") &&
+      !decisions.some((item) => item.decision_id === reverse)
+    )
       decisions.push(supersededDecision(prior, storedNode));
   }
-  const index = existing.findIndex((item) => item.version_id === storedNode.version_id);
-  if (index === -1) existing.push(storedNode);
-  else existing[index] = storedNode;
+  existing.push(storedNode);
 }
 
 export function deduplicatedByVersion(records: readonly MemoryNode[]): MemoryNode[] {
@@ -269,7 +294,9 @@ function writeMemoryRecords(
   existing: MemoryNode[],
   candidates: Map<string, MemoryNode>,
   decisions: MemoryDecision[],
+  sources: PendingSources,
 ): void {
+  for (const [digest, body] of sources) atomicWrite(resolve(paths.sources, `${digest}.json`), body);
   atomicWrite(paths.facts, jsonl(sortedByVersion(existing)));
   atomicWrite(paths.candidates, jsonl(sortedByVersion(candidates)));
   atomicWrite(paths.decisions, jsonl(validatedDecisions(decisions)));
@@ -295,6 +322,30 @@ function validatedDecisions(decisions: readonly MemoryDecision[]): MemoryDecisio
     );
 }
 
+/** Fact and candidate versions that a recorded decision has taken out of use. */
+function withdrawnVersions(
+  facts: readonly MemoryNode[],
+  decisions: readonly MemoryDecision[],
+): Set<string> {
+  // Only a promotion writes a fact with a repository source, at its transaction time.
+  const promotedAt = new Map(
+    facts
+      .filter((item) => !item.source_ref.startsWith("memory:"))
+      .map((item) => [item.version_id, item.transaction_time]),
+  );
+  return new Set(
+    decisions
+      .filter(
+        (item) =>
+          item.decision === "superseded" ||
+          item.decision === "rejected" ||
+          (item.decision === "invalidated" &&
+            !((promotedAt.get(item.candidate_id) ?? "") > item.recorded_at)),
+      )
+      .map((item) => item.candidate_id),
+  );
+}
+
 export function memoryStatus(projectRoot: string): Record<string, unknown> {
   const paths = { ...memoryPaths(projectRoot), projectRoot };
   const facts = readJsonl<MemoryNode>(paths.facts);
@@ -302,13 +353,9 @@ export function memoryStatus(projectRoot: string): Record<string, unknown> {
   const decisions = readJsonl<MemoryDecision>(paths.decisions);
   const decided = new Set(decisions.map((item) => item.candidate_id));
   const staleFacts = facts.filter((item) => !memorySourceCurrent(paths, item)).length;
-  const superseded = new Set(
-    decisions
-      .filter((item) => ["superseded", "invalidated", "rejected"].includes(item.decision))
-      .map((item) => item.candidate_id),
-  );
+  const withdrawn = withdrawnVersions(facts, decisions);
   const currentFacts = facts.filter(
-    (item) => memorySourceCurrent(paths, item) && !superseded.has(item.version_id),
+    (item) => memorySourceCurrent(paths, item) && !withdrawn.has(item.version_id),
   );
   const logicalCounts = new Map<string, number>();
   for (const item of currentFacts)
@@ -369,46 +416,64 @@ export function decideMemory({
     const candidate = readJsonl<MemoryNode>(paths.candidates).find(
       (item) => item.version_id === candidateId,
     );
-    if (!candidate) throw new Error(`memory candidate not found: ${candidateId}`);
+    const facts = new Map(
+      readJsonl<MemoryNode>(paths.facts).map((item) => [item.version_id, item]),
+    );
+    if (!candidate && !(decision === "rejected" && facts.has(candidateId)))
+      throw new Error(`memory candidate not found: ${candidateId}`);
     const recordedAt = new Date().toISOString();
-    const record = {
+    const sourceDigest = sha256(readFileSync(absolute));
+    const targets =
+      candidate && decision === "rejected"
+        ? [candidateId, ...promotedVersions(candidate, facts, readJsonl(paths.decisions))]
+        : [candidateId];
+    const records = targets.map((target) => ({
       schema_version: "1.0.0",
-      decision_id: sha256(`${candidateId}\0${decision}\0${actor}\0${recordedAt}`),
-      candidate_id: candidateId,
+      decision_id: sha256(`${target}\0${decision}\0${actor}\0${recordedAt}`),
+      candidate_id: target,
       decision,
       actor,
       rationale,
       source_ref: sourceRef,
-      source_digest: sha256(readFileSync(absolute)),
+      source_digest: sourceDigest,
       recorded_at: recordedAt,
-    };
-    if (!graphContractValidators().decision(record))
+    }));
+    if (!records.every((record) => graphContractValidators().decision(record)))
       throw new Error("graph memory decision does not satisfy its contract");
-    appendJsonl(paths.decisions, record);
-    if (decision === "promoted") {
-      const facts = new Map(
-        readJsonl<MemoryNode>(paths.facts).map((item) => [item.version_id, item]),
-      );
-      const promotedVersion = sha256(
-        `${candidate.kind}\0${candidate.logical_id}\0${record.source_digest}`,
-      );
-      facts.set(promotedVersion, {
+    appendJsonl(paths.decisions, records);
+    if (candidate && decision === "promoted") {
+      const version = promotedVersion(candidate, sourceDigest);
+      facts.set(version, {
         ...candidate,
-        version_id: promotedVersion,
+        version_id: version,
         trust_class: "verified-derived",
         source_ref: sourceRef,
-        source_digest: record.source_digest,
+        source_digest: sourceDigest,
         transaction_time: recordedAt,
         valid_from: recordedAt,
         valid_to: null,
       });
-      atomicWrite(
-        paths.facts,
-        jsonl([...facts.values()].sort((a, b) => a.version_id.localeCompare(b.version_id))),
-      );
+      atomicWrite(paths.facts, jsonl(sortedByVersion(facts)));
     }
-    return record;
+    return records[0];
   });
+}
+
+function promotedVersion(candidate: MemoryNode, sourceDigest: string): string {
+  return sha256(`${candidate.kind}\0${candidate.logical_id}\0${sourceDigest}`);
+}
+
+/** Versions of the stored facts that were promoted from this candidate. */
+function promotedVersions(
+  candidate: MemoryNode,
+  facts: ReadonlyMap<string, MemoryNode>,
+  decisions: readonly MemoryDecision[],
+): string[] {
+  const versions = decisions
+    .filter((item) => item.decision === "promoted" && item.candidate_id === candidate.version_id)
+    .map((item) => promotedVersion(candidate, item.source_digest))
+    .filter((version) => facts.has(version));
+  return [...new Set(versions)];
 }
 
 /**
@@ -449,6 +514,7 @@ export function rebuildMemory({
           }));
       })
       .sort((a, b) => a.mtime - b.mtime || a.id.localeCompare(b.id));
+    const sources: PendingSources = new Map();
     const imported: string[] = [];
     const skipped: string[] = [];
     for (const run of runs) {
@@ -463,14 +529,15 @@ export function rebuildMemory({
           existing,
           candidates,
           decisions,
+          sources,
         );
         imported.push(run.id);
       } catch {
         skipped.push(run.id); // a run without a projectable graph must not block the rebuild
       }
     }
-    if (runId) importRunMemory(paths, runId, existing, candidates, decisions);
-    writeMemoryRecords(paths, existing, candidates, decisions);
+    if (runId) importRunMemory(paths, runId, existing, candidates, decisions, sources);
+    writeMemoryRecords(paths, existing, candidates, decisions, sources);
     return { rebuilt: true, run_id: runId ?? null, imported_runs: imported, skipped_runs: skipped };
   });
 }
@@ -485,40 +552,37 @@ export function retrieveMemoryContext({
   limit?: number;
 }): Array<Record<string, unknown>> {
   const paths = { ...memoryPaths(projectRoot), projectRoot };
-  const decisions = readJsonl<MemoryDecision>(paths.decisions);
-  const rejected = new Set(
-    decisions.filter((item) => item.decision === "rejected").map((item) => item.candidate_id),
+  const facts = readJsonl<MemoryNode>(paths.facts);
+  const withdrawn = withdrawnVersions(facts, readJsonl<MemoryDecision>(paths.decisions));
+  const current = facts.filter(
+    (item) =>
+      item.repository_id === paths.repositoryId &&
+      !withdrawn.has(item.version_id) &&
+      memorySourceCurrent(paths, item) &&
+      ["authoritative", "verified-derived"].includes(item.trust_class),
   );
-  const superseded = new Set(
-    decisions
-      .filter((item) => ["superseded", "invalidated"].includes(item.decision))
-      .map((item) => item.candidate_id),
-  );
+  const versions = new Map<string, number>();
+  for (const item of current)
+    versions.set(item.logical_id, (versions.get(item.logical_id) ?? 0) + 1);
   const queryTokens = tokens(seed);
-  return readJsonl<MemoryNode>(paths.facts)
-    .filter(
-      (item) =>
-        item.repository_id === paths.repositoryId &&
-        !rejected.has(item.version_id) &&
-        !superseded.has(item.version_id) &&
-        memorySourceCurrent(paths, item) &&
-        ["authoritative", "verified-derived"].includes(item.trust_class),
-    )
-    .map((item) => ({
-      item,
-      score: [...queryTokens].filter((token) =>
-        tokens(`${item.logical_id} ${canonicalJson(item.attributes)}`).has(token),
-      ).length,
-    }))
-    .filter((entry) => entry.score > 0)
-    .sort((a, b) => b.score - a.score || a.item.logical_id.localeCompare(b.item.logical_id))
-    .slice(0, Math.min(limit, 200))
-    .map(({ item }) => ({
-      logical_id: item.logical_id,
-      kind: item.kind,
-      trust_class: item.trust_class,
-      source_ref: item.source_ref,
-      source_digest: item.source_digest,
-      attributes: item.attributes,
-    }));
+  return (
+    current
+      // Two current versions of one record contradict each other, so neither is served.
+      .filter((item) => versions.get(item.logical_id) === 1)
+      .map((item) => {
+        const words = tokens(`${item.logical_id} ${canonicalJson(item.attributes)}`);
+        return { item, score: [...queryTokens].filter((token) => words.has(token)).length };
+      })
+      .filter((entry) => entry.score > 0)
+      .sort((a, b) => b.score - a.score || a.item.logical_id.localeCompare(b.item.logical_id))
+      .slice(0, Math.min(limit, 200))
+      .map(({ item }) => ({
+        logical_id: item.logical_id,
+        kind: item.kind,
+        trust_class: item.trust_class,
+        source_ref: item.source_ref,
+        source_digest: item.source_digest,
+        attributes: item.attributes,
+      }))
+  );
 }

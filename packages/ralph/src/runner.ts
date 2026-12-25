@@ -1,6 +1,16 @@
 /** Runs one bounded provider attempt and persists a story through its transaction. */
-import { accessSync, constants, mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
-import { delimiter, dirname, join, relative } from "node:path";
+import {
+  accessSync,
+  constants,
+  mkdtempSync,
+  realpathSync,
+  rmdirSync,
+  rmSync,
+  statSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
+import { basename, delimiter, dirname, isAbsolute, join, relative } from "node:path";
 import { EXIT, RalphError, errorMessage } from "./errors.js";
 import { createdLine, extractReportPath, pathMatchesScope } from "./prd.js";
 import { appendRelative, atomicWriteRelative, readRelative } from "./safe-fs.js";
@@ -9,10 +19,12 @@ import { syncAgents } from "./helper.js";
 import { clearFailure, markPassed } from "./state.js";
 import {
   beginTransaction,
+  dropNewPaths,
   markContainmentUncertain,
   pendingTransaction,
   prepareTransaction,
   promoteTransaction,
+  recordProvider,
   recoverTransaction,
   transactionDiff,
   verifyTransaction,
@@ -25,8 +37,9 @@ import {
   REPORT_LIMIT,
   RAW_LIMIT,
   supervise,
+  TIMEOUT_EXIT,
 } from "./supervisor.js";
-import { safeRelativePath } from "./util.js";
+import { safeRelativePath, sha256 } from "./util.js";
 import type { CliOptions, Mode, Prd, RuntimePaths, Story } from "./types.js";
 import type { Logger } from "./logger.js";
 
@@ -91,25 +104,49 @@ export function codexExecutable(repoRoot: string): string {
 }
 
 export function sanitizedEnv(cwd: string): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { PWD: cwd, CODEX_INTERNAL_ORIGINATOR_OVERRIDE: "codex_cli_rs" };
+  const env: NodeJS.ProcessEnv = {
+    PWD: cwd,
+    CODEX_INTERNAL_ORIGINATOR_OVERRIDE: "codex_cli_rs",
+    // Byte code written by a check run would count as a change outside the story's scope.
+    PYTHONDONTWRITEBYTECODE: "1",
+  };
   for (const name of ALLOWLIST) if (process.env[name] !== undefined) env[name] = process.env[name];
   return env;
 }
 
+// Every quantifier that can be retried from many start positions is bounded, to stay linear.
+const REDACTIONS: Array<[RegExp, string]> = [
+  [
+    /-----BEGIN [A-Z ]{0,40}PRIVATE KEY[A-Z ]{0,10}-----[\s\S]*?(?:-----END [A-Z ]{0,40}PRIVATE KEY[A-Z ]{0,10}-----|$)/gu,
+    "[REDACTED]",
+  ],
+  // NAME=value, NAME: value and the quoted or escaped JSON forms.
+  [
+    /(\b(?:[A-Za-z_][A-Za-z0-9_]{0,63})?(?:TOKEN|SECRET|PASSWORD|API[-_]?KEY|ACCESS[-_]?KEY|PRIVATE[-_]?KEY)[A-Za-z0-9_]{0,64}\\{0,2}["']?\s*[:=]\s*\\{0,2}["':]?)[^\s"'}{,\\]+/giu,
+    "$1[REDACTED]",
+  ],
+  [
+    /((?:--?(?:token|secret|password|api-key|api_key|access-key|access_key|private-key|private_key))(?:\s+|=))\S+/giu,
+    "$1[REDACTED]",
+  ],
+  [
+    /(Authorization\\{0,2}["']?\s*[:=]\s*\\{0,2}["']?(?:(?:Bearer|Basic|Token|ApiKey)[ \t]+)?)[^\s"'\\,}]+/giu,
+    "$1[REDACTED]",
+  ],
+  [/(\b[a-z][a-z0-9+.-]{0,31}:\/\/)[^\s/@:"']{0,256}:[^\s/@"']{1,256}@/giu, "$1[REDACTED]@"],
+  [/AKIA[0-9A-Z]{16}/gu, "[REDACTED]"],
+  [/\b(?:sk|rk|pk)-[A-Za-z0-9_-]{10,}\b/gu, "[REDACTED]"],
+  [/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b/gu, "[REDACTED]"],
+  [/\bgithub_pat_[A-Za-z0-9_]{20,}/gu, "[REDACTED]"],
+  [/\bglpat-[A-Za-z0-9_-]{20,}/gu, "[REDACTED]"],
+  [/\bxox[abposr]-[A-Za-z0-9-]{10,}/gu, "[REDACTED]"],
+];
+
 function redact(text: string): string {
-  return text
-    .replace(
-      /(\b(?:[A-Za-z_][A-Za-z0-9_]{0,63})?(?:TOKEN|SECRET|PASSWORD|API_KEY|ACCESS_KEY|PRIVATE_KEY)[A-Za-z0-9_]{0,64}\s*[:=]\s*["':]?)[^\s"'}{,]+/giu,
-      "$1[REDACTED]",
-    )
-    .replace(
-      /((?:--?(?:token|secret|password|api-key|api_key|access-key|access_key|private-key|private_key))(?:\s+|=))\S+/giu,
-      "$1[REDACTED]",
-    )
-    .replace(/(Authorization:\s*Bearer\s+)\S+/giu, "$1[REDACTED]")
-    .replace(/AKIA[0-9A-Z]{16}/gu, "[REDACTED]")
-    .replace(/\b(?:sk|rk|pk)-[A-Za-z0-9_-]{10,}\b/gu, "[REDACTED]")
-    .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b/gu, "[REDACTED]");
+  return REDACTIONS.reduce(
+    (result, [pattern, replacement]) => result.replace(pattern, replacement),
+    text,
+  );
 }
 
 /** Reports whether a value contains a credential shape that the output redaction would mask. */
@@ -126,11 +163,40 @@ function reportContract(report: string, storyId: string, options: CliOptions): n
   return 0;
 }
 
+/** Plain reason for the exit codes Ralph itself assigns to an attempt. */
+export function exitReason(code: number): string | undefined {
+  return new Map([
+    [41, "report has no `## External References` section"],
+    [42, "report cites no source link"],
+    [43, "report has no access date in YYYY-MM-DD form"],
+    [44, "provider returned no report"],
+    [TIMEOUT_EXIT, "provider exceeded its deadline"],
+    [OVERFLOW_EXIT, "provider output exceeded its size limit"],
+  ]).get(code);
+}
+
+/** Bytes of stderr kept, so that redaction sees whole lines before the excerpt is cut. */
+const STDERR_TAIL = 64 * 1024;
+
+/** A short redacted end of stderr, for runs whose provider output is not captured. */
+function excerpt(stderr: Buffer): string {
+  return redact(stderr.toString("utf8")).trimEnd().split("\n").slice(-5).join("\n").slice(-1000);
+}
+
+/** Where a provider runs, and what has to happen around its attempts. */
+interface Workspace {
+  root: string;
+  /** Rebuilds the workspace before a retry, so no attempt inherits another's files. */
+  renew?: () => Promise<void>;
+  /** Told the provider's process group while it may be running, then null. */
+  running?: (pgid: number | null) => void;
+}
+
 async function runCodex(
   paths: RuntimePaths,
   storyId: string,
   prompt: string,
-  toolRoot: string,
+  workspace: Workspace,
   mode: Mode,
   sandbox: string,
   options: CliOptions,
@@ -140,13 +206,25 @@ async function runCodex(
   let lastCode = 1;
   for (let attempt = 1; attempt <= options.maxAttempts; attempt++) {
     if (options.signal?.aborted) return { code: ABORT_EXIT, report: "" };
+    if (attempt > 1) await workspace.renew?.();
+    const toolRoot = workspace.root;
+    let stderr: Buffer = Buffer.alloc(0);
     const temporary = mkdtempSync(join(paths.stateDir, `.codex-${storyId}-`));
     const raw = join(temporary, "raw.log");
     const report = join(temporary, "last-message.md");
     const args = [
       "-a",
       "never",
-      ...(mode === "fixing" ? ["-c", "sandbox_workspace_write.writable_roots=[]"] : []),
+      ...(mode === "fixing"
+        ? [
+            "-c",
+            "sandbox_workspace_write.writable_roots=[]",
+            "-c",
+            "sandbox_workspace_write.exclude_slash_tmp=true",
+            "-c",
+            "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+          ]
+        : []),
       ...(options.search ? ["--search"] : []),
       "exec",
       // The fixing workspace is a temporary copy without .git; the sandbox flags and the transaction enforce the boundary.
@@ -175,7 +253,12 @@ async function runCodex(
         rawLimit: RAW_LIMIT,
         reportLimit: REPORT_LIMIT,
         signal: options.signal,
+        onSpawn: (pid) => workspace.running?.(pid),
+        onStderr: (chunk) => {
+          stderr = Buffer.concat([stderr, chunk]).subarray(-STDERR_TAIL);
+        },
       });
+      if (lastCode !== CONTAINMENT_EXIT) workspace.running?.(null);
     } catch (error) {
       rmSync(temporary, { recursive: true, force: true });
       throw new RalphError(
@@ -211,15 +294,19 @@ async function runCodex(
       rmSync(temporary, { recursive: true, force: true });
       return { code: 0, report: reportText };
     }
-    appendRelative(paths.repoRoot, runLog, redact(rawText));
-    if (lastCode === 124)
+    const failure = options.captureToolOutput
+      ? redact(rawText)
+      : `codex story=${storyId} exit=${lastCode}\n${excerpt(stderr)}\n`;
+    appendRelative(paths.repoRoot, runLog, failure);
+    if (lastCode === TIMEOUT_EXIT)
       logger.event("WARN", `story=${storyId} codex_deadline_exceeded attempt=${attempt}`);
     if (lastCode === OVERFLOW_EXIT)
       logger.event("WARN", `story=${storyId} codex_output_overflow attempt=${attempt}`);
-    if (attempt === options.maxAttempts && rawText)
-      process.stderr.write(
-        `[ralph] codex failure excerpt (redacted):\n${redact(rawText).split("\n").slice(-25).join("\n")}\n`,
-      );
+    const shown = options.captureToolOutput
+      ? redact(rawText).split("\n").slice(-25).join("\n")
+      : excerpt(stderr);
+    if (attempt === options.maxAttempts && shown)
+      process.stderr.write(`[ralph] codex failure excerpt (redacted):\n${shown}\n`);
     rmSync(temporary, { recursive: true, force: true });
     if (attempt < options.maxAttempts) await new Promise((resolve) => setTimeout(resolve, 1000));
   }
@@ -243,33 +330,51 @@ function packagePrefix(paths: RuntimePaths): string {
   return value ? `${safeRelativePath(value)}/` : "";
 }
 
-function signature(path: string): string {
+/** learnings.md content, or undefined when the file does not exist. */
+function readLearnings(root: string, path: string): Buffer | undefined {
   try {
-    const stat = statSync(path);
-    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
-  } catch {
-    return "__missing__";
+    return readRelative(root, path, 16 * 1024 * 1024);
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+    throw error;
   }
+}
+
+/** True when the file grew and kept everything it had: rewriting or deleting is not an entry. */
+function appended(before: Buffer | undefined, after: Buffer | undefined): boolean {
+  const kept = before ?? Buffer.alloc(0);
+  return (
+    after !== undefined && after.length > kept.length && after.subarray(0, kept.length).equals(kept)
+  );
 }
 
 export async function modelPreflight(
   paths: RuntimePaths,
   options: CliOptions,
-  mode: Mode,
-  sandbox: string,
   logger: Logger,
 ): Promise<void> {
   if (!options.modelPreflight) return;
-  const result = await runCodex(
-    paths,
-    "MODEL_PREFLIGHT",
-    "Reply with exactly:\nMODEL_PREFLIGHT_OK\n",
-    paths.repoRoot,
-    mode,
-    sandbox,
-    options,
-    logger,
-  );
+  // The provider only has to answer, so it gets an empty directory and no write access.
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ralph-preflight-")));
+  let result: Awaited<ReturnType<typeof runCodex>>;
+  try {
+    result = await runCodex(
+      paths,
+      "MODEL_PREFLIGHT",
+      "Reply with exactly:\nMODEL_PREFLIGHT_OK\n",
+      { root },
+      "audit",
+      "read-only",
+      options,
+      logger,
+    );
+  } finally {
+    try {
+      rmdirSync(root);
+    } catch {
+      /* a directory that is not empty is left for the OS to reap */
+    }
+  }
   if (result.code === CONTAINMENT_EXIT)
     throw new RalphError(
       "Model preflight containment is uncertain; recovery evidence is retained",
@@ -277,7 +382,7 @@ export async function modelPreflight(
     );
   if (result.code !== 0 || result.report.trim() !== "MODEL_PREFLIGHT_OK")
     throw new RalphError(
-      `Model preflight check failed (model=${options.model ?? ""} rc=${result.code})`,
+      `Model preflight check failed (model=${options.model ?? ""} rc=${result.code}${exitReason(result.code) ? `: ${exitReason(result.code)}` : ""})`,
       EXIT.tool,
     );
   logger.event("INFO", `model_preflight_ok tool=codex model=${options.model ?? ""}`);
@@ -317,6 +422,8 @@ const PROTECTED_NAMES = [
   "uv.lock",
   "composer.lock",
   "go.sum",
+  // One submodule declaration would stop every later fixing run.
+  ".gitmodules",
 ];
 
 /** Fixed denylist checked independently of story scope, at any depth, ignoring letter case. */
@@ -326,6 +433,74 @@ export function isProtectedPath(path: string): boolean {
   return (
     parts.some((part) => PROTECTED_DIRECTORIES.some((entry) => entry.toLowerCase() === part)) ||
     PROTECTED_NAMES.some((entry) => entry.toLowerCase() === name)
+  );
+}
+
+/** A story changed something it may not; these count towards skipping the story. */
+export class ScopeViolation extends RalphError {
+  public constructor(message: string) {
+    super(message, EXIT.scope);
+  }
+}
+
+/**
+ * The given untracked paths (directories end in a slash) that a `.gitignore` of the live repository
+ * covers; none if Git fails.
+ */
+export function gitIgnored(repoRoot: string, candidates: string[]): ReadonlySet<string> {
+  if (!candidates.length) return new Set();
+  const env = { ...process.env };
+  for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"]) delete env[name];
+  const result = spawnSync(
+    "git",
+    ["-C", repoRoot, "-c", "core.fsmonitor=false", "check-ignore", "-v", "-z", "--stdin"],
+    {
+      env,
+      input: `${candidates.join("\0")}\0`,
+      encoding: "utf8",
+      maxBuffer: 256 * 1024 * 1024,
+      timeout: 60_000,
+    },
+  );
+  if (result.error || result.status !== 0) return new Set();
+  const fields = result.stdout.split("\0");
+  const ignored = new Set<string>();
+  for (let index = 0; index + 3 < fields.length; index += 4) {
+    const [source = "", , pattern = "", path = ""] = fields.slice(index, index + 4);
+    // Personal exclude files do not count, and `!` marks a path that a pattern keeps.
+    if (basename(source) === ".gitignore" && !isAbsolute(source) && !pattern.startsWith("!"))
+      ignored.add(path);
+  }
+  return ignored;
+}
+
+/** Refuses runtime, protected and out-of-scope changes. */
+function assertStoryChanges(
+  story: Story,
+  changed: string[],
+  reportPath: string,
+  prefix: string,
+  options: CliOptions,
+): void {
+  const reject = (what: string, found: string[]): void => {
+    if (found.length)
+      throw new ScopeViolation(
+        `Story ${story.id} modified ${what}:\n${found.map((path) => `- ${path}`).join("\n")}\nThe isolated workspace was discarded; the live repository was not changed`,
+      );
+  };
+  reject(
+    "Ralph runtime paths, which are never writable",
+    changed.filter((path) => path !== reportPath && isRuntimePath(path, prefix, options)),
+  );
+  const exempt = (path: string): boolean =>
+    path === reportPath || (options.requireLearningEntry && path === `${prefix}learnings.md`);
+  reject(
+    "protected paths, which no story scope can unlock",
+    changed.filter((path) => !exempt(path) && isProtectedPath(path)),
+  );
+  reject(
+    "files outside scope",
+    changed.filter((path) => !exempt(path) && !pathMatchesScope(story, path)),
   );
 }
 
@@ -350,15 +525,28 @@ export async function processStory(
     logger.log(`dry-run: would persist report=${reportPath} for ${story.id}`);
     return 0;
   }
-  let transaction: ReturnType<typeof beginTransaction> | undefined;
-  let toolRoot = paths.repoRoot;
-  let learningBefore = "__missing__";
+  let transaction: Awaited<ReturnType<typeof beginTransaction>> | undefined;
+  const workspace: Workspace = { root: paths.repoRoot };
+  const prefix = mode === "fixing" ? packagePrefix(paths) : "";
+  const learnings = `${prefix}learnings.md`;
+  let learningBefore: Buffer | undefined;
+  const begin = async (): Promise<void> => {
+    // Finishes the cleanup of a committed transaction whose files could not be removed before.
+    recoverTransaction(paths);
+    transaction = await beginTransaction(paths, options.signal);
+    workspace.root = transaction.workspace;
+    if (options.requireLearningEntry) learningBefore = readLearnings(workspace.root, learnings);
+  };
   try {
     if (mode === "fixing") {
-      transaction = beginTransaction(paths);
-      toolRoot = transaction.workspace;
-      if (options.requireLearningEntry)
-        learningBefore = signature(join(toolRoot, packagePrefix(paths), "learnings.md"));
+      await begin();
+      workspace.renew = async () => {
+        transaction = undefined;
+        await begin();
+      };
+      workspace.running = (pgid) => {
+        if (transaction) recordProvider(transaction.journalPath, pgid);
+      };
       logger.event("INFO", `fixing_transaction_started story=${story.id}`);
     }
     const prompt = buildPrompt(
@@ -368,7 +556,7 @@ export async function processStory(
       reportPath,
       sandbox,
       options,
-      toolRoot,
+      workspace.root,
       prd.defaults.lint_detection_order,
     );
     logger.event("STORY_START", `id=${story.id} mode=${mode} report=${reportPath}`);
@@ -377,7 +565,7 @@ export async function processStory(
       paths,
       story.id,
       prompt,
-      toolRoot,
+      workspace,
       mode,
       sandbox,
       options,
@@ -411,35 +599,29 @@ export async function processStory(
       return result.code;
     }
     if (mode === "fixing" && transaction) {
-      const prefix = packagePrefix(paths);
-      const changed = transactionDiff(paths, transaction.journalPath);
-      const runtime = changed.filter(
-        (path) => path !== reportPath && isRuntimePath(path, prefix, options),
+      const dropped = dropNewPaths(paths, transaction.journalPath, (added) => {
+        const files = added.filter((candidate) => {
+          const path = candidate.replace(/\/$/u, "");
+          return (
+            path !== reportPath &&
+            path !== learnings &&
+            !isRuntimePath(path, prefix, options) &&
+            !pathMatchesScope(story, path)
+          );
+        });
+        return gitIgnored(paths.repoRoot, files);
+      });
+      if (dropped.length)
+        logger.warn(
+          `story ${story.id}: left out ${dropped.length} new ignored path(s): ${dropped.join(", ")}`,
+        );
+      assertStoryChanges(
+        story,
+        transactionDiff(paths, transaction.journalPath),
+        reportPath,
+        prefix,
+        options,
       );
-      if (runtime.length)
-        throw new RalphError(
-          `Story ${story.id} modified Ralph runtime paths, which are never writable:\n${runtime.map((path) => `- ${path}`).join("\n")}\nThe isolated workspace was discarded; the live repository was not changed`,
-          EXIT.scope,
-        );
-      const exempt = (path: string): boolean =>
-        path === reportPath || (options.requireLearningEntry && path === `${prefix}learnings.md`);
-      const denied = changed.filter((path) => !exempt(path) && isProtectedPath(path));
-      if (denied.length)
-        throw new RalphError(
-          `Story ${story.id} modified protected paths, which no story scope can unlock:\n${denied.map((path) => `- ${path}`).join("\n")}\nThe isolated workspace was discarded; the live repository was not changed`,
-          EXIT.scope,
-        );
-      const violations = changed.filter(
-        (path) =>
-          path !== reportPath &&
-          !(options.requireLearningEntry && path === `${prefix}learnings.md`) &&
-          !pathMatchesScope(story, path),
-      );
-      if (violations.length)
-        throw new RalphError(
-          `Story ${story.id} modified files outside scope:\n${violations.map((path) => `- ${path}`).join("\n")}\nThe isolated workspace was discarded; the live repository was not changed`,
-          EXIT.scope,
-        );
     }
     if (result.code !== 0) {
       if (transaction) {
@@ -448,21 +630,35 @@ export async function processStory(
       }
       return result.code;
     }
-    if (
-      mode === "fixing" &&
-      options.requireLearningEntry &&
-      signature(join(toolRoot, packagePrefix(paths), "learnings.md")) === learningBefore
-    )
-      throw new RalphError(
-        `fixing story ${story.id} requires at least one new learnings.md entry`,
-        EXIT.tool,
-      );
+    let learningAfter: Buffer | undefined;
+    if (mode === "fixing" && options.requireLearningEntry) {
+      learningAfter = readLearnings(workspace.root, learnings);
+      if (!appended(learningBefore, learningAfter))
+        throw new RalphError(
+          `fixing story ${story.id} requires at least one new learnings.md entry, appended to the existing content`,
+          EXIT.tool,
+        );
+    }
     if (options.signal?.aborted) return abandon(paths, transaction);
-    atomicWriteRelative(toolRoot, reportPath, result.report);
-    markPassed(paths, prd, story.id, reportPath, toolRoot);
+    atomicWriteRelative(workspace.root, reportPath, result.report);
+    const written = markPassed(paths, prd, story.id, reportPath, workspace.root);
     if (transaction) {
       if (options.signal?.aborted) return abandon(paths, transaction);
-      prepareTransaction(paths, transaction.journalPath);
+      // The files Ralph wrote or checked must be promoted exactly as they were then.
+      const expected = new Map([
+        [reportPath, sha256(result.report)],
+        [relative(paths.repoRoot, paths.prdFile).split("\\").join("/"), sha256(written)],
+      ]);
+      if (learningAfter) expected.set(learnings, sha256(learningAfter));
+      const promoted = prepareTransaction(paths, transaction.journalPath, expected);
+      // Checked again on the manifest that is promoted: a late writer may have changed more.
+      assertStoryChanges(
+        story,
+        promoted.filter((path) => !expected.has(path)),
+        reportPath,
+        prefix,
+        options,
+      );
       const drift = verifyTransaction(paths, transaction.journalPath);
       if (drift.length)
         throw new RalphError(
@@ -474,13 +670,21 @@ export async function processStory(
       transaction = undefined;
       logger.event("INFO", `fixing_transaction_committed story=${story.id}`);
     }
-    clearFailure(paths, story.id);
+    try {
+      clearFailure(paths, story.id);
+    } catch (error) {
+      // The story is already recorded; a damaged counter file must not end the run here.
+      logger.warn(`could not clear the failure count for ${story.id}: ${errorMessage(error)}`);
+    }
     if (options.autoSyncAgents && mode === "fixing") {
       const agentsPath = `${packagePrefix(paths)}AGENTS.md`;
       if (pathMatchesScope(story, agentsPath)) {
         try {
-          syncAgents(dirname(paths.prdFile));
-          logger.event("INFO", "agents_synced_from_learnings");
+          const synced = syncAgents(dirname(paths.prdFile));
+          logger.event(
+            "INFO",
+            synced ? "agents_synced_from_learnings" : "agents_sync_from_learnings_unchanged",
+          );
         } catch {
           logger.event("WARN", "agents_sync_from_learnings_failed");
         }
@@ -496,10 +700,13 @@ export async function processStory(
     if (transaction) {
       try {
         recoverTransaction(paths);
-      } catch {
-        /* Retain private journal for the next run. */
+      } catch (failure) {
+        // The private journal stays for the next run, and the user has to hear about it.
+        if (options.signal?.aborted) throw failure;
       }
     }
+    // An interrupted copy is a cancellation, not a failed story.
+    if (options.signal?.aborted) return ABORT_EXIT;
     throw error;
   }
 }

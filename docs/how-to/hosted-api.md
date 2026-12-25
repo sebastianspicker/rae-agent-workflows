@@ -1,7 +1,7 @@
 ---
 status: experimental
 owner: orchestration
-last_reviewed: 2026-10-07
+last_reviewed: 2026-12-25
 source_of_truth: apps/platform/src/http.ts
 evidence_links: ../reference/claims/claims-ledger.md
 ---
@@ -33,25 +33,41 @@ that listener also exposes `/ready`. Management Host and peer checks reject
 non-loopback access. `GET /.well-known/oauth-protected-resource` describes the MCP
 resource when OIDC is configured.
 
+A request target that cannot be parsed or contains a backslash answers `400`.
+So does any request body holding a string or key with U+0000 or an unpaired
+UTF-16 surrogate, because the database cannot store it.
+
 ## Route groups
 
 | Route | Required scope | Notes |
 | --- | --- | --- |
-| `POST /api/v2/revisions`, activate, or diff | `rae.policy.write` | Uploads, validates, compares, or activates an exact immutable revision. Activation requires `Idempotency-Key`. |
+| `POST /api/v2/revisions`, activate, or diff | `rae.policy.write` | Uploads, validates, compares, or activates an exact immutable revision. Activation requires `Idempotency-Key`. It only records the choice: no route returns the active revision, and a run uses the revision sent in its own envelope. |
 | `POST /api/v2/runs` | `rae.run.submit` | Requires `Idempotency-Key`; the run envelope is limited to 256 KiB. |
-| `GET /api/v2/runs/<id>` and `/events` | `rae.run.read` | Reads an authorized run or cursor-paged events; `?stream=true&from=<id>` opens bounded SSE. |
+| `GET /api/v2/runs/<id>` and `/events` | `rae.run.read` | Reads an authorized run or cursor-paged events; `?stream=true&from=<id>` opens bounded SSE (see below). |
 | `POST /api/v2/runs/<id>/cancel` | `rae.run.cancel` | Requires `Idempotency-Key`. |
 | `POST /api/v2/runs/<id>/signals` | `rae.run.signal` | Requires `Idempotency-Key`. |
 | `POST /api/v2/runs/<id>/rebind` | `rae.run.rebind` | Requires `Idempotency-Key`, an operator decision, matching digests, and a worker registered for the run's project. |
 | Worker register, claim, and heartbeat | `rae.work.claim` | Worker subject must equal the supplied stable worker identifier. |
 | Worker report, failure, and artifact upload | `rae.work.report` | Reports require the current fenced lease. |
 | Artifact download | `rae.run.read` | Available only for authorized projects when storage is configured. |
-| `POST /mcp` | Per-tool `rae.run.*` scope | Stateless Streamable HTTP MCP compatibility surface. |
+| `POST /mcp` | Per-tool `rae.run.*` scope | Stateless Streamable HTTP MCP compatibility surface. `GET` and `DELETE` answer `405`; a JSON-RPC batch (array body) answers `400`. |
 
 All listed routes are implementation references, not a stability commitment.
 The request parser accepts JSON bodies up to 1,050,000 bytes. Mutating run
 operations named above enforce `Idempotency-Key`; callers must provide one for
 every mutation. Revision upload also computes and verifies the supplied digest.
+
+## Run reads, node events and streams
+
+`GET /api/v2/runs/<id>` and the MCP run reads list `nodes` as
+`{id, key, state}`, ordered by `key`, and include `pinnedWorkerId`,
+`repositoryDigest` and `worktreeDigest` (`null` when unset). The payloads of
+`node.succeeded` and `node.failed` events carry `nodeId` and `nodeKey`.
+
+An event stream lasts at most 30 minutes. If the run is still active then, the
+last message is `event: reconnect`; reconnect to continue. Without `from`, the
+stream starts after the `Last-Event-ID` request header. A client that accepts
+no data for 30 seconds is disconnected.
 
 ## Bounded event pages and uploads
 
@@ -68,9 +84,13 @@ conflicting concurrent submission answers `409`.
 Nodes are independent, unordered work items: they have no dependencies, all
 start queued, and a failed node does not cancel its siblings. The run ends when
 every node is terminal and fails if any node failed. Workers claim queued nodes
-in a deterministic order: older runs first, then by node `key` (byte-wise); the
-claim order is not an execution-order guarantee, because workers run read nodes
-concurrently.
+in a deterministic order: older runs first, then by node `key` (byte-wise).
+
+A run is pinned to the first worker that claims one of its nodes, and a worker
+executes one claim at a time, so a run executes one node at a time. The
+control plane would allow up to four concurrent read leases on a run, which
+only matters if several processes share one worker ID. Do not rely on claim
+order as an execution-order guarantee.
 
 Artifact verification atomically claims the reservation and validates its
 worker, project, node and active fence before object-storage access. It stops
@@ -115,13 +135,17 @@ execution profile`.
 ## Worker protocol
 
 Register first, then claim work. A worker uses HTTPS, long-polls for up to 25
-seconds, sends a heartbeat every `heartbeatSeconds` from the claim (20 by
+seconds (the control plane shortens the wait to `leaseSeconds` minus two
+heartbeat intervals when that is less), sends a heartbeat every `heartbeatSeconds` from the claim (20 by
 default), and reports success or failure with the claim's node identifier and
 fence value. A heartbeat answered with `409`, `401`, `403` or another client
 error aborts the claim at once. Network failures, `5xx`, `408` and `429` are
 retried with backoff until the local lease deadline (last successful renewal
 plus `leaseSeconds`) passes, which aborts the claim; there is no fixed count of
 failed heartbeats. Reporting waits for provider containment.
+
+A worker repeats a claim whose reply it did not receive with the same
+`Idempotency-Key`, and gets the same lease back.
 
 With `RAE_PLATFORM_UPLOAD_ARTIFACTS=true` the worker uploads each successful
 attempt's `output.json` and `events.jsonl` before reporting: reserve, presigned

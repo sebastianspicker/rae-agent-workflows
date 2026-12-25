@@ -71,7 +71,7 @@ const resources = (input: number, output: number, cost: number, agent_calls: num
 const baseRun = (overrides: Partial<OperatorRun>): OperatorRun => ({
   id: "run-demo",
   branch: "rae/demo-evidence",
-  workspace_mode: "isolated",
+  workspace_mode: "git-worktree",
   workspace_label: "Mock worktree",
   phase_order: ["inspect", "plan", "verify", "ship"],
   gates: [
@@ -192,7 +192,7 @@ export function createDemoFixtures(): DemoFixtures {
         {
           seq: 3,
           ts: "2026-09-02T09:37:00.000Z",
-          phase: run.current_phase,
+          phase: run.current_phase ?? undefined,
           event: run.status === "completed" ? "run completed" : "verification pending",
           status: run.status === "completed" ? "pass" : "pending",
           tier: "judgment",
@@ -202,7 +202,7 @@ export function createDemoFixtures(): DemoFixtures {
   );
   const definition = workflow();
   return {
-    projects: [{ id: "demo-project", label: "Mock repository · no filesystem access" }],
+    projects: [{ id: "demo-project", label: "Mock repository (no filesystem access)" }],
     profiles: [
       {
         id: "demo-standard",

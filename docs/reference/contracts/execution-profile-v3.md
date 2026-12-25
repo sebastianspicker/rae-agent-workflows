@@ -56,6 +56,11 @@ admits only read, glob, grep, workspace edit when required, and RAE's opaque
 verification broker. Shell, web, external-directory, subagent, skill, plugin,
 question, and unapproved MCP access remain denied.
 
+OpenCode 1.x is supported. Version 2 changed the command line and the
+configuration output that RAE checks, so RAE refuses it. A workspace with its own
+`opencode.json` or `opencode.jsonc` is refused too, because that file could send
+prompts and the credential to another host.
+
 The first OpenCode release supports provider models configured in OpenCode,
 including `opencode/...` and `openrouter/...`. RAE does not call OpenRouter
 directly.

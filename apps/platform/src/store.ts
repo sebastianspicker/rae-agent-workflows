@@ -35,6 +35,23 @@ export const TERMINAL_NODE_STATES: readonly NodeState[] = Object.freeze([
 ]);
 const ACTIVE_RUN_STATES: readonly RunState[] = Object.freeze([RUN_STATE.QUEUED, RUN_STATE.RUNNING]);
 const MAX_LONG_POLL_SECONDS = 25;
+const MIGRATION_LOCK_KEY = 726_165_001;
+/** A pinned worker unseen for this many leases no longer counts as serving its runs. */
+const STALE_WORKER_LEASES = 3;
+/**
+ * A worker's local lease deadline starts when it sends the claim, so a grant late in the poll must
+ * still leave time for two heartbeats.
+ */
+function claimWaitSeconds(
+  requested: number,
+  { leaseSeconds, heartbeatSeconds }: Required<LeaseTiming>,
+) {
+  return Math.min(
+    MAX_LONG_POLL_SECONDS,
+    Math.max(0, leaseSeconds - 2 * heartbeatSeconds),
+    Math.max(0, requested || 0),
+  );
+}
 /** Claims a node may use before an expired lease fails it with "attempts exhausted". */
 export const MAX_NODE_ATTEMPTS = 3;
 const ATTEMPTS_EXHAUSTED = { message: "attempts exhausted", code: "attempts_exhausted" };
@@ -211,6 +228,12 @@ export class PostgresStore {
     pool.on?.("error", (error) =>
       logger("error", "idle PostgreSQL client failed", { error: error.message }),
     );
+    // pg-pool drops its listener while a client is checked out; the pending query still rejects.
+    pool.on?.("connect", (client) =>
+      client.on("error", (error) =>
+        logger("error", "PostgreSQL client connection failed", { error: error.message }),
+      ),
+    );
     return new PostgresStore(pool, timing, logger);
   }
   async close() {
@@ -261,7 +284,8 @@ export class PostgresStore {
         } catch (error) {
           client.off("notification", onNotification);
           client.off("error", onError);
-          client.release();
+          // A connection lost during LISTEN was already released by onError.
+          this.releaseNotificationClient(client, error as Error);
           throw error;
         }
         client.__raeNotificationHandlers = { onNotification, onError };
@@ -379,8 +403,9 @@ export class PostgresStore {
   private async managementQuery<Row>(
     signal: AbortSignal | undefined,
     text: string,
+    values?: unknown[],
   ): Promise<QueryResult<Row>> {
-    if (!signal) return this.query<Row>(text);
+    if (!signal) return this.query<Row>(text, values);
     signal.throwIfAborted();
     const client = await this.pool.connect();
     let released = false;
@@ -395,7 +420,7 @@ export class PostgresStore {
       signal.throwIfAborted();
       await client.query("BEGIN");
       await client.query("SET LOCAL statement_timeout='2000ms'");
-      const result = await client.query<Row>(text);
+      const result = await client.query<Row>(text, values);
       await client.query("COMMIT");
       return result;
     } catch (error) {
@@ -431,6 +456,8 @@ export class PostgresStore {
     await this.transaction(async (client) => {
       // Explicit migrations may legitimately exceed the pooled statement timeout.
       await client.query("SET LOCAL statement_timeout=0");
+      // Concurrent migrate processes wait here and then see the version as applied.
+      await client.query("SELECT pg_advisory_xact_lock($1)", [MIGRATION_LOCK_KEY]);
       await client.query(
         "CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())",
       );
@@ -519,7 +546,7 @@ export class PostgresStore {
       const response = { id: runId, state: "queued" };
       await client.query(
         "INSERT INTO events (run_id,type,payload,traceparent) VALUES ($1,'run.queued',$2::jsonb,$3)",
-        [runId, json(response), traceparent],
+        [runId, json({ runId, ...response }), traceparent],
       );
       await client.query("SELECT pg_notify('rae_platform_work','work')");
       await insertIdempotent(client, scope, "run", response, expected);
@@ -678,14 +705,20 @@ export class PostgresStore {
       "UPDATE run_nodes SET state='queued' WHERE state='leased' AND attempt_count < $2 AND id = ANY($1::uuid[])",
       [nodeIds, MAX_NODE_ATTEMPTS],
     );
-    const exhausted = await client.query<{ id: string; run_id: string; attempt_count: number }>(
-      "UPDATE run_nodes SET state='failed' WHERE state='leased' AND attempt_count >= $2 AND id = ANY($1::uuid[]) RETURNING id,run_id,attempt_count",
+    const exhausted = await client.query<{
+      id: string;
+      run_id: string;
+      node_key: string;
+      attempt_count: number;
+    }>(
+      "UPDATE run_nodes SET state='failed' WHERE state='leased' AND attempt_count >= $2 AND id = ANY($1::uuid[]) RETURNING id,run_id,node_key,attempt_count",
       [nodeIds, MAX_NODE_ATTEMPTS],
     );
     for (const node of exhausted.rows) {
       const payload = json({
         runId: node.run_id,
         nodeId: node.id,
+        nodeKey: node.node_key,
         fence: node.attempt_count,
         result: ATTEMPTS_EXHAUSTED,
       });
@@ -798,6 +831,8 @@ export class PostgresStore {
              to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "createdAt"`,
           [runId, `signal.${kind}`, json(payload)],
         );
+        // A claim that skipped the locked run row probes again.
+        await client.query("SELECT pg_notify('rae_platform_work','signalled')");
         return event.rows[0];
       },
       requestDigest({ runId, kind, payload }),
@@ -906,6 +941,7 @@ export class PostgresStore {
           'UPDATE runs SET pinned_worker_id=$2 WHERE id=$1 RETURNING id AS "runId", pinned_worker_id AS "workerId"',
           [runId, workerId],
         );
+        await client.query("SELECT pg_notify('rae_platform_work','rebound')");
         return result.rows[0];
       },
       requestDigest({ runId, workerId, repositoryDigest, worktreeDigest }),
@@ -913,7 +949,7 @@ export class PostgresStore {
   }
   async getRun(runId: string): Promise<RunView | null> {
     const result = await this.query<RunView>(
-      'SELECT id,project_id AS "projectId",state,request,traceparent,created_at AS "createdAt",updated_at AS "updatedAt",cancelled_at AS "cancelledAt" FROM runs WHERE id=$1',
+      'SELECT id,project_id AS "projectId",state,request,traceparent,created_at AS "createdAt",updated_at AS "updatedAt",cancelled_at AS "cancelledAt",pinned_worker_id AS "pinnedWorkerId",repository_digest AS "repositoryDigest",worktree_digest AS "worktreeDigest",(SELECT COALESCE(json_agg(json_build_object(\'id\',n.id,\'key\',n.node_key,\'state\',n.state) ORDER BY n.node_key COLLATE "C"), \'[]\') FROM run_nodes n WHERE n.run_id=runs.id) AS nodes FROM runs WHERE id=$1',
       [runId],
     );
     return result.rows[0] || null;
@@ -966,7 +1002,8 @@ export class PostgresStore {
   async metricsSnapshot(signal?: AbortSignal) {
     const result = await this.managementQuery<Record<string, number>>(
       signal,
-      'SELECT (SELECT count(*) FROM run_nodes WHERE state=\'queued\')::int AS "queueDepth", 0::int AS "activeWaits", COALESCE(EXTRACT(EPOCH FROM now()-max(last_seen_at)),0)::float AS "workerFreshnessSeconds" FROM workers',
+      'SELECT (SELECT count(*) FROM run_nodes WHERE state=\'queued\')::int AS "queueDepth", 0::int AS "activeWaits", COALESCE(EXTRACT(EPOCH FROM now()-max(last_seen_at)),0)::float AS "workerFreshnessSeconds", (SELECT count(*) FROM run_nodes n JOIN runs r ON r.id=n.run_id JOIN workers p ON p.id=r.pinned_worker_id WHERE n.state=\'queued\' AND p.last_seen_at < now() - ($1::integer * interval \'1 second\'))::int AS "staleWorkerQueueDepth" FROM workers',
+      [STALE_WORKER_LEASES * this.leaseSeconds],
     );
     const snapshot = result.rows[0] || {};
     snapshot.activeWaits = this.workWaiters.size;
@@ -994,6 +1031,8 @@ export class PostgresStore {
         [workerId],
       );
       if (!workerResult.rowCount) throw unregisteredWorkerError();
+      // An idle worker only polls, so claims count as a sign of life too.
+      await client.query("UPDATE workers SET last_seen_at=now() WHERE id=$1", [workerId]);
       const worker = workerResult.rows[0].capabilities;
       const membership = worker.projects ?? [];
       const wildcard = projects.includes("*") && membership.includes("*");
@@ -1095,7 +1134,7 @@ export class PostgresStore {
     if (!idempotencyKey)
       throw Object.assign(new Error("Idempotency-Key is required"), { statusCode: 400 });
     if (this.closed) throw storeClosedError();
-    const waitSeconds = Math.min(MAX_LONG_POLL_SECONDS, Math.max(0, longPollSeconds || 0));
+    const waitSeconds = claimWaitSeconds(longPollSeconds, this);
     const deadline = Date.now() + waitSeconds * 1000;
     while (true) {
       const remainingMs = Math.max(0, deadline - Date.now());
@@ -1212,7 +1251,7 @@ export class PostgresStore {
         throw Object.assign(new Error("lease missing, expired, or fenced"), { statusCode: 409 });
       const state = outcome === RUN_STATE.SUCCEEDED ? NODE_STATE.SUCCEEDED : NODE_STATE.FAILED;
       const nodeUpdate = await client.query(
-        "UPDATE run_nodes SET state=$2 WHERE id=$1 AND state='leased' RETURNING run_id",
+        "UPDATE run_nodes SET state=$2 WHERE id=$1 AND state='leased' RETURNING run_id,node_key",
         [nodeId, state],
       );
       const attemptUpdate = await client.query(
@@ -1224,7 +1263,7 @@ export class PostgresStore {
       await client.query("INSERT INTO events (run_id,type,payload) VALUES ($1,$2,$3::jsonb)", [
         runId,
         `node.${state}`,
-        json({ runId, nodeId, fence, result }),
+        json({ runId, nodeId, nodeKey: nodeUpdate.rows[0].node_key, fence, result }),
       ]);
       const runState = await this.settleRun(client, runId);
       await client.query("SELECT pg_notify('rae_platform_work','reported')");
@@ -1449,7 +1488,8 @@ export class MemoryStore {
         };
         this.runs.set(run.id, run);
         this.events.set(run.id, []);
-        this.appendEvent(run.id, "run.queued", { runId: run.id }, traceparent);
+        const queued = { runId: run.id, id: run.id, state: run.state };
+        this.appendEvent(run.id, "run.queued", queued, traceparent);
         for (const node of nodes)
           this.nodes.set(id(), {
             runId: run.id,
@@ -1465,8 +1505,14 @@ export class MemoryStore {
       { requestDigest: expected },
     );
   }
-  async getRun(runId: string) {
-    return this.runs.get(runId) || null;
+  async getRun(runId: string): Promise<(MemoryRun & { nodes: RunNodeView[] }) | null> {
+    const run = this.runs.get(runId);
+    if (!run) return null;
+    const nodes = [...this.nodes]
+      .filter(([, node]) => node.runId === runId)
+      .map(([nodeId, { key, state }]) => ({ id: nodeId, key, state }))
+      .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    return { ...run, nodes };
   }
   listRunEvents(runId: string, options: Parameters<typeof pageRunEvents>[2] = {}) {
     return pageRunEvents(this, runId, options);
@@ -1496,6 +1542,16 @@ export class MemoryStore {
       queueDepth: [...this.nodes.values()].filter((node) => node.state === NODE_STATE.QUEUED)
         .length,
       activeWaits: this.workWaiters.size,
+      staleWorkerQueueDepth: [...this.nodes.values()].filter((node) => {
+        const pinned = this.runs.get(node.runId)?.pinnedWorkerId;
+        const worker = pinned ? this.workers.get(pinned) : undefined;
+        return (
+          node.state === NODE_STATE.QUEUED &&
+          worker !== undefined &&
+          Date.now() - Date.parse(worker.lastSeenAt) >
+            STALE_WORKER_LEASES * this.leaseSeconds * 1000
+        );
+      }).length,
       workerFreshnessSeconds: lastSeen.length
         ? Math.max(0, (Date.now() - Math.max(...lastSeen)) / 1000)
         : 0,
@@ -1638,7 +1694,13 @@ export class MemoryStore {
   /** Fails a node that used all its attempts, then settles the run like a reported failure. */
   private failExhausted(nodeId: string, node: MemoryNode, run: MemoryRun) {
     node.state = NODE_STATE.FAILED;
-    const payload = { runId: run.id, nodeId, fence: node.attempts, result: ATTEMPTS_EXHAUSTED };
+    const payload = {
+      runId: run.id,
+      nodeId,
+      nodeKey: node.key,
+      fence: node.attempts,
+      result: ATTEMPTS_EXHAUSTED,
+    };
     const completedAt = this.timestamp();
     this.appendEvent(run.id, "node.failed", payload, null, completedAt);
     this.settleRun(run, completedAt);
@@ -1662,6 +1724,7 @@ export class MemoryStore {
     if (this.closed) throw storeClosedError();
     const worker = this.workers.get(workerId);
     if (!worker) throw unregisteredWorkerError();
+    worker.lastSeenAt = new Date().toISOString();
     this.reclaimExpired();
     const wildcard = projects.includes("*") && worker.projects.includes("*");
     const permitted = projects.includes("*")
@@ -1734,7 +1797,7 @@ export class MemoryStore {
       operationKey("claim", workerId),
       idempotencyKey,
       async () => {
-        const waitSeconds = Math.min(MAX_LONG_POLL_SECONDS, Math.max(0, longPollSeconds || 0));
+        const waitSeconds = claimWaitSeconds(longPollSeconds, this);
         const deadline = this.now() + waitSeconds * 1000;
         while (true) {
           const remainingMs = Math.max(0, deadline - this.now());
@@ -1785,6 +1848,7 @@ export class MemoryStore {
     )
       throw Object.assign(new Error("lease missing, expired, or fenced"), { statusCode: 409 });
     lease.expiresAt = this.now() + this.leaseSeconds * 1000;
+    worker.lastSeenAt = new Date().toISOString();
     return { expiresAt: new Date(lease.expiresAt).toISOString() };
   }
   async report({
@@ -1821,7 +1885,7 @@ export class MemoryStore {
           const state = outcome === RUN_STATE.SUCCEEDED ? NODE_STATE.SUCCEEDED : NODE_STATE.FAILED;
           node.state = state;
           this.leases.delete(nodeId);
-          const eventPayload = { runId: run.id, nodeId, fence, result };
+          const eventPayload = { runId: run.id, nodeId, nodeKey: node.key, fence, result };
           const completedAt = this.timestamp();
           this.appendEvent(run.id, `node.${state}`, eventPayload, null, completedAt);
           this.settleRun(run, completedAt);
@@ -1844,6 +1908,7 @@ export class MemoryStore {
             throw Object.assign(new Error("run is no longer active"), { statusCode: 409 });
           const event = this.appendEvent(runId, `signal.${kind}`, payload);
           if (!event) throw Object.assign(new Error("run not found"), { statusCode: 404 });
+          this.notifyWork();
           return { ...event, id: String(event.id) };
         }),
       { requestDigest: requestDigest({ runId, kind, payload }) },
@@ -1913,6 +1978,7 @@ export class MemoryStore {
         )
           throw Object.assign(new Error("run has an unexpired lease"), { statusCode: 409 });
         run.pinnedWorkerId = workerId;
+        this.notifyWork();
         return { runId, workerId };
       },
       { requestDigest: expected },
@@ -2111,6 +2177,7 @@ import type {
   MemoryEvent,
   PlatformRevision,
   RunView,
+  RunNodeView,
   Claim,
   ReportResult,
   WorkerCapabilities,

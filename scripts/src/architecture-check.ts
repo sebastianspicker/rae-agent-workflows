@@ -15,9 +15,11 @@ const layerRanks: Record<string, number> = {
   cli: 4,
 };
 const engineSource = "packages/engine/src/";
+const engineScripts = "packages/engine/scripts/";
 /** Repository areas the engine must never import, by path prefix and by package name. */
 const forbiddenEnginePaths = [
   "apps/",
+  "integrations/",
   "packages/ralph/",
   "packages/dev-tools/",
   "profiles/",
@@ -38,7 +40,8 @@ const forbiddenEnginePackages = [
 const importPatterns = [
   /\b(?:import|export)\s+(?:type\s+)?(?:\*(?:\s+as\s+\w+)?|\{[^}]*\}|\w+(?:\s*,\s*(?:\{[^}]*\}|\*\s+as\s+\w+))?)\s*from\s*["']([^"'\n]+)["']/g,
   /^\s*import\s+["']([^"'\n]+)["']/gm,
-  /\bimport\(\s*["']([^"'\n]+)["']\s*\)/g,
+  /\bimport\(\s*["'`]([^"'`\n]+)["'`]\s*[,)]/g,
+  /\b(?:require|createRequire\([^)\n]*\))\(\s*["'`]([^"'`\n]+)["'`]\s*\)/g,
 ];
 
 interface ImportReference {
@@ -81,7 +84,7 @@ function packageMatches(specifier: string, name: string): boolean {
 /** Checks one engine source file against the layer order and the engine's import boundary. */
 export function checkEngineFile(file: string, source: string): Violation[] {
   const violations: Violation[] = [];
-  const layer = engineLayer(file);
+  const layer = file.startsWith(engineScripts) ? "public" : engineLayer(file);
   const rank = layerRanks[layer];
   if (layer !== "public" && rank === undefined)
     violations.push({ file, line: 1, message: `engine file is outside a known layer (${layer})` });
@@ -125,6 +128,7 @@ export function checkConsumerFile(file: string, source: string): Violation[] {
 /** Path prefixes of repository code that consumes the engine and may import only its root. */
 const consumerPrefixes = [
   "apps/",
+  "integrations/",
   "packages/ralph/src/",
   "packages/dev-tools/",
   "scripts/src/",
@@ -142,6 +146,11 @@ export function checkSources(sources: readonly SourceRecord[]): Violation[] {
   const violations: Violation[] = [];
   for (const { path, content } of sources) {
     if (!path.endsWith(".ts") || path.split("/").includes("node_modules")) continue;
+    if (path.startsWith(engineScripts)) {
+      // Engine scripts stand above the layers but keep the engine's import boundary.
+      violations.push(...checkEngineFile(path, content));
+      continue;
+    }
     const engine = path.startsWith(engineSource);
     const consumer = consumerPrefixes.some((prefix) => path.startsWith(prefix));
     if (!engine && !consumer) continue;
@@ -157,6 +166,8 @@ export function checkArchitecture(files = repositoryFiles()): Violation[] {
   for (const file of files)
     if (file.endsWith(".ts"))
       sources.push({ path: file, content: readFileSync(resolve(repositoryRoot, file), "utf8") });
+  if (!sources.some(({ path }) => path.startsWith(engineSource)))
+    throw new Error("no engine source files found, so nothing was checked");
   return checkSources(sources);
 }
 

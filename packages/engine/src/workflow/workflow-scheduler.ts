@@ -6,6 +6,7 @@ import { scheduleWorkflowV21 } from "./workflow-scheduler-v21.js";
 import { scheduleWorkflowV22 } from "./workflow-scheduler-v22.js";
 import {
   abortOnStop,
+  attemptFailure,
   conditionMatches as edgeConditionMatches,
   contextInputs,
   digest,
@@ -13,17 +14,25 @@ import {
   decideBoundedRepeat,
   drainSettled,
   gateProgress,
+  guardMessage,
   isContextEdge,
   isProviderKind,
   latestPersistedEnvelope,
   noProgressMessage,
   MAX_LOOP_ITERATION,
   ownershipPlanInput,
+  persistedAttemptCount,
   persistEnvelope,
   persistFailedAttempt,
+  recordedGuardBreach,
   runBudgetStop,
 } from "./workflow-scheduler-common.js";
-import type { LoopLedger, LoopState, RunBudgetStop } from "./workflow-scheduler-common.js";
+import type {
+  GuardResolved,
+  LoopLedger,
+  LoopState,
+  RunBudgetStop,
+} from "./workflow-scheduler-common.js";
 import type {
   JsonValue,
   WorkflowsNodeEnvelopeV2,
@@ -100,6 +109,8 @@ export interface ScheduleWorkflowOptions {
   contextMode?: string;
   /** Wall clock in milliseconds; injectable so tests can exhaust `max_wall_clock_seconds`. */
   now?: () => number;
+  /** Tells whether the worktree matches the fingerprint of a recorded guard breach again. */
+  guardResolved?: GuardResolved;
 }
 
 function freezeEnvelope(
@@ -287,6 +298,7 @@ export async function scheduleWorkflow({
   contextPolicy,
   contextMode = "legacy",
   now = Date.now,
+  guardResolved = () => false,
 }: ScheduleWorkflowOptions): Promise<unknown> {
   if (suppliedWorkflow?.schema_version === "2.2.0") {
     return (scheduleWorkflowV22 as unknown as VersionedScheduler)({
@@ -304,6 +316,7 @@ export async function scheduleWorkflow({
       verifiedGraphRecords,
       admittedMemory,
       contextPolicy,
+      guardResolved,
     });
   }
   if (suppliedWorkflow?.schema_version === "2.1.0") {
@@ -322,6 +335,7 @@ export async function scheduleWorkflow({
       contextMode,
       maxRepairRounds,
       now,
+      guardResolved,
     });
   }
   // Stored snapshots validate structurally so newer authoring rules cannot strand a resumed run.
@@ -335,11 +349,16 @@ export async function scheduleWorkflow({
   if (!Number.isInteger(repairLimit) || repairLimit < 0)
     throw new Error("max repair rounds must be from 0 to 5");
 
+  const breach = recordedGuardBreach(runDir, guardResolved);
+  if (breach) throw new Error(breach);
   const nodes = new Map<string, WorkflowV2Node>(workflow.nodes.map((node) => [node.id, node]));
   const v2ResumeEnvelopes = resumeEnvelopes as WorkflowsNodeEnvelopeV2[];
-  const completed = new Map<string, Readonly<WorkflowsNodeEnvelopeV2>>(
-    v2ResumeEnvelopes.map((envelope) => [envelope.node_id, Object.freeze(envelope)]),
-  );
+  const completed = new Map<string, Readonly<WorkflowsNodeEnvelopeV2>>();
+  for (const envelope of v2ResumeEnvelopes) {
+    const known = completed.get(envelope.node_id);
+    if (!known || (known.loop_iteration ?? 1) <= (envelope.loop_iteration ?? 1))
+      completed.set(envelope.node_id, Object.freeze(envelope));
+  }
   const tierResolver: TierResolver =
     (resolveTier as TierResolver | undefined) ?? ((tier) => ({ tier: tier ?? "standard" }));
   const running = new Map<string, Promise<SettledNode>>();
@@ -351,11 +370,19 @@ export async function scheduleWorkflow({
   // Failing gate and previous output handed to a loop-back target when its loop restarts (F-063).
   const loopFeedback = new Map<string, WorkflowInput[]>();
   const loopIterationLimits = new Map<string, number>();
-  let attemptsUsed = v2ResumeEnvelopes.reduce((total, envelope) => total + envelope.attempt, 0);
+  // Runs recorded before thrown attempts were kept on disk only have the attempt numbers.
+  let attemptsUsed = Math.max(
+    v2ResumeEnvelopes.reduce((total, envelope) => total + envelope.attempt, 0),
+    persistedAttemptCount(runDir, (nodeId) => nodes.has(nodeId)),
+  );
   // Provider attempts carry across resumes, like the per-node attempt total above.
-  let providerAttempts = v2ResumeEnvelopes
-    .filter((envelope) => isProviderKind(nodes.get(envelope.node_id)?.kind ?? ""))
-    .reduce((total, envelope) => total + envelope.attempt, 0);
+  const isProviderNode = (nodeId: string): boolean => isProviderKind(nodes.get(nodeId)?.kind ?? "");
+  let providerAttempts = Math.max(
+    v2ResumeEnvelopes
+      .filter((envelope) => isProviderNode(envelope.node_id))
+      .reduce((total, envelope) => total + envelope.attempt, 0),
+    persistedAttemptCount(runDir, isProviderNode),
+  );
   const startedAt = now();
   let budgetStop: RunBudgetStop | null = null;
   const budgetFor = (wantsProvider: boolean): RunBudgetStop | null =>
@@ -380,8 +407,9 @@ export async function scheduleWorkflow({
     const latestIteration = Math.max(1, ...members.map((envelope) => envelope.loop_iteration ?? 1));
     loopIterations.set(loop.id, latestIteration);
     // Members persisted by earlier iterations are stale; resume inside the newest iteration.
-    for (const envelope of members) {
-      if ((envelope.loop_iteration ?? 1) < latestIteration) completed.delete(envelope.node_id);
+    for (const member of loop.loop?.members ?? []) {
+      const newest = completed.get(member);
+      if (newest && (newest.loop_iteration ?? 1) < latestIteration) completed.delete(member);
     }
     // Restore repair accounting and no-progress history from failed gates of earlier iterations.
     const failedGates = new Map<number, WorkflowsNodeEnvelopeV2>();
@@ -529,10 +557,14 @@ export async function scheduleWorkflow({
       emit("node_completed", { node_id: node.id, attempt, status: envelope.status });
       return envelope;
     } catch (error) {
-      const flagged = error as { workflowWaiting?: unknown; workflowTerminal?: unknown } | null;
-      if (flagged?.workflowWaiting === true || flagged?.workflowTerminal === true) throw error;
-      if (!abort.signal.aborted) {
-        const payload = { status: "failed", message: String(error) };
+      const failure = attemptFailure(error);
+      if (failure.waiting || (failure.terminal && !failure.guard)) throw error;
+      if (!abort.signal.aborted || failure.guard) {
+        const payload = {
+          status: "failed",
+          message: String(error),
+          ...(failure.guard ? { guard: failure.guard } : {}),
+        };
         persistFailedAttempt(
           runDir,
           freezeEnvelope({
@@ -553,6 +585,8 @@ export async function scheduleWorkflow({
         attempt,
         message: error instanceof Error ? error.message : String(error),
       });
+      if (failure.guard) throw new Error(guardMessage(node.id, (error as Error).message));
+      if (failure.noRetry) throw error;
       const stop = budgetFor(isProviderKind(node.kind));
       if (stop && attempt < attemptsLimit) budgetStop ??= stop;
       if (attempt < attemptsLimit && !abort.signal.aborted && !stopRequested() && !stop) {
@@ -674,8 +708,25 @@ export async function scheduleWorkflow({
     return true;
   }
 
+  async function throughResult(node: string): Promise<unknown> {
+    await drainRunning();
+    emit("workflow_through_reached", { node_id: node });
+    return {
+      status: "through",
+      completed,
+      workflow_digest: workflowHash,
+      loop_rounds: loopRepairs,
+    };
+  }
+
   async function mainLoop(): Promise<unknown> {
     while (!completed.has(workflow.terminal_node)) {
+      // A resume can start past the node, and a condition can route around it.
+      if (
+        through &&
+        (completed.has(through) || disabledNodes(workflow, completed, running).has(through))
+      )
+        return throughResult(through);
       if (stopRequested()) {
         abort.abort(new Error("workflow stop requested"));
         await drainRunning();
@@ -712,16 +763,7 @@ export async function scheduleWorkflow({
         throw settled.error;
       }
       completed.set(settled.node.id, settled.envelope);
-      if (through === settled.node.id) {
-        await drainRunning();
-        emit("workflow_through_reached", { node_id: through });
-        return {
-          status: "through",
-          completed,
-          workflow_digest: workflowHash,
-          loop_rounds: loopRepairs,
-        };
-      }
+      if (through === settled.node.id) return throughResult(through);
       const loopState = maybeRepeatLoop(settled.node, settled.envelope);
       if (!["none", "repeat"].includes(loopState)) {
         emit("loop_exhausted", { node_id: settled.node.id, reason: loopState });

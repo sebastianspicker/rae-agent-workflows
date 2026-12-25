@@ -7,7 +7,7 @@ export interface OperatorTransport {
   eventStream?(path: string, options?: RequestInit): Promise<Response>;
 }
 
-type HttpError = Error & { status: number };
+type HttpError = Error & { status: number; code?: string };
 let transport: OperatorTransport | null = null;
 let toastTimer: number | undefined;
 
@@ -55,6 +55,8 @@ export async function api<T = unknown>(path: string, options: RequestInit = {}):
         : `Request failed (${response.status})`;
     const error = new Error(message) as HttpError;
     error.status = response.status;
+    const code = (payload as { error?: { code?: unknown } } | null)?.error?.code;
+    if (typeof code === "string") error.code = code;
     throw error;
   }
   return payload as T;
@@ -123,6 +125,6 @@ export function setConnection(stateValue: string, label: string, detail = "Local
   dot.setAttribute("aria-hidden", "true");
   title.textContent = label;
   description.textContent = detail;
-  copy.append(title, description);
+  copy.append(title, " ", description);
   status.replaceChildren(dot, copy);
 }

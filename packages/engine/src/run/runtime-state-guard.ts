@@ -348,6 +348,16 @@ function acquireGuardClaim(paths: GuardPaths): GuardClaim {
   return { found: true, path: target };
 }
 
+/**
+ * Deletes a settled claim. The rename comes first because a process killed halfway through the
+ * deletion would otherwise leave a claim without a manifest, which blocks every later command.
+ */
+function discardClaim(claimPath: string): void {
+  const discarded = resolve(dirname(claimPath), `.discarded-${randomUUID()}`);
+  renameSync(claimPath, discarded);
+  rmSync(discarded, { recursive: true, force: true });
+}
+
 function releaseClaimForRetry(paths: GuardPaths, claimPath: string): void {
   if (!existsSync(claimPath) || existsSync(paths.active)) return;
   renameSync(claimPath, paths.active);
@@ -709,6 +719,16 @@ function restoreSnapshot(
   pipelineRoot: string,
   afterPipelineRemoval: (() => void) | null = null,
 ): void {
+  // Checked in full before anything is removed: a damaged snapshot must not cost the live state.
+  for (const entry of manifest.entries.filter((item) => item.kind === "file")) {
+    try {
+      if (!snapshotFile(activePath, manifest, entry.ref)) throw new Error("payload is missing");
+    } catch (error) {
+      throw new Error(
+        `pipeline state guard snapshot cannot be used (${entry.ref}: ${error instanceof Error ? error.message : String(error)}); the state in ${pipelineRoot} was left as it is`,
+      );
+    }
+  }
   rmSync(pipelineRoot, { recursive: true, force: true });
   afterPipelineRemoval?.();
   mkdirSync(pipelineRoot, { mode: 0o700 });
@@ -754,7 +774,7 @@ function activeGuardError(
   const phase = manifest.phase ?? "unknown";
   return Object.assign(
     new Error(
-      `pipeline phase ${phase} is guarded and may still be active; runtime state access is refused`,
+      `pipeline phase ${phase} is guarded and may still be active; runtime state access is refused. Wait for the phase to end, or stop the run with: rae agent stop --run-id <id>`,
     ),
     { code: "E_PIPELINE_PHASE_ACTIVE", status: 409 },
   );
@@ -1001,7 +1021,7 @@ function restoreGuardedRuntime(
       `pipeline state restoration could not be verified: ${residual.slice(0, 8).join(", ")}`,
     );
   }
-  rmSync(claim.path, { recursive: true, force: true });
+  discardClaim(claim.path);
   return restoredGuardResult(manifest, options.recovery, state);
 }
 
@@ -1027,7 +1047,7 @@ export function reconcileRuntimeStateGuard(
     const runtimeState = guardedRuntimeState(claim.path, manifest, pipelineRoot, allowedRefs);
     const tampered = runtimeStateWasTampered(runtimeState, recovery);
     if (!tampered) {
-      rmSync(claim.path, { recursive: true, force: true });
+      discardClaim(claim.path);
       return {
         found: true,
         restored: false,

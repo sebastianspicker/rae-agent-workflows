@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import { cleanMessage, transformCommit, type Target } from "./objects.js";
+import { cleanMessage, hasExtendedTrailer, transformCommit, type Target } from "./objects.js";
 
 export interface Repository {
   url: string;
@@ -40,8 +40,12 @@ export interface RewriteResult {
   residualRefs?: string[];
   /** An --apply found no commit to rewrite, so no refs were created or pushed. */
   nothingToChange?: boolean;
-  /** Non-fatal problems after a completed rewrite. */
+  /** Non-fatal problems found before or after a rewrite. */
   warnings?: string[];
+  /** After a local-only rewrite: the leased push that publishes it. */
+  publishCommand?: string;
+  /** After a local-only rewrite: moves the branch back to the recovery ref. */
+  restoreCommand?: string;
 }
 /** Recognised GitHub remote shapes; owner and repository capture groups come first. */
 const GITHUB_URLS = [
@@ -104,6 +108,9 @@ function referenceTransactions(
   branch: string,
   expected: string,
 ): { update: (commands: string[]) => void; close: () => void } {
+  // The guard reads HEAD and HEAD.lock as files, which reftable storage does not provide.
+  if (text(path, "rev-parse", "--show-ref-format") === "reftable")
+    throw new Error("Reftable ref storage is unsupported; refusing rewrite");
   const head = text(path, "rev-parse", "--path-format=absolute", "--git-path", "HEAD");
   const existingHook = text(
     path,
@@ -170,6 +177,179 @@ function referenceTransactions(
 }
 function tree(path: string, commit: string): string {
   return text(path, "rev-parse", `${commit}^{tree}`);
+}
+
+/** Raw commit objects in the order requested, read by one Git process per batch. */
+function readCommits(path: string, oids: readonly string[]): Buffer[] {
+  const commits: Buffer[] = [];
+  for (let index = 0; index < oids.length; index += 1000) {
+    const batch = oids.slice(index, index + 1000);
+    const output = git(path, ["cat-file", "--batch"], `${batch.join("\n")}\n`);
+    let offset = 0;
+    for (const commit of batch) {
+      const end = output.indexOf("\n", offset);
+      const [name, type, size] = output.subarray(offset, end).toString("ascii").split(" ");
+      if (end < 0 || name !== commit || type !== "commit")
+        throw new Error(`Cannot read commit ${commit}`);
+      offset = end + 1 + Number(size);
+      commits.push(output.subarray(end + 1, offset));
+      offset++;
+    }
+  }
+  return commits;
+}
+function messageOf(raw: Buffer): Buffer {
+  return raw.subarray(raw.indexOf(Buffer.from("\n\n")) + 2);
+}
+/** The first header line of a commit object names its tree. */
+function treeLine(raw: Buffer): string {
+  return raw.subarray(0, raw.indexOf("\n")).toString("ascii");
+}
+/** Hash (and optionally store) a transformed commit; a failure names the commit it came from. */
+function hashCommit(path: string, source: string, bytes: Buffer, store: boolean): string {
+  try {
+    return git(path, ["hash-object", "-t", "commit", ...(store ? ["-w"] : []), "--stdin"], bytes)
+      .toString("ascii")
+      .trim();
+  } catch (error) {
+    throw new Error(`Commit ${source}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+/** `transformCommit`, with the commit named in its errors. */
+function transform(
+  commit: string,
+  ...args: Parameters<typeof transformCommit>
+): ReturnType<typeof transformCommit> {
+  try {
+    return transformCommit(...args);
+  } catch (error) {
+    throw new Error(`Commit ${commit}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+function warn(result: RewriteResult, warning: string): void {
+  result.warnings = [...(result.warnings ?? []), warning];
+}
+function matchesRepository(candidate: string, url: string): boolean {
+  try {
+    return githubIdentity(candidate) === githubIdentity(url);
+  } catch {
+    return false;
+  }
+}
+
+/** A checkout whose GitHub remotes all name other repositories is probably not the one meant. */
+function namesOtherRepository(path: string, url: string): boolean {
+  const urls = text(path, "remote")
+    .split("\n")
+    .filter(Boolean)
+    .flatMap((remote) => {
+      try {
+        return text(path, "remote", "get-url", "--all", remote).split("\n");
+      } catch {
+        // A remote known only from other settings has no URL to compare.
+        return [];
+      }
+    });
+  const github = urls.filter((candidate) => GITHUB_URLS.some((shape) => shape.test(candidate)));
+  return github.length > 0 && !github.some((candidate) => matchesRepository(candidate, url));
+}
+
+/** Notes are keyed by commit id, so they do not follow a rewritten commit. */
+function warnAboutNotes(path: string, changed: ReadonlySet<string>, result: RewriteResult): void {
+  const noted = new Set<string>();
+  // Notes only inform the user, so failing to read them must not stop the rewrite.
+  const read = (what: string, ...args: string[]): string[] => {
+    try {
+      return text(path, ...args).split("\n");
+    } catch (error) {
+      warn(
+        result,
+        `Could not read ${what}; check for notes on rewritten commits (${error instanceof Error ? error.message : String(error)})`,
+      );
+      return [];
+    }
+  };
+  for (const ref of read("the notes refs", "for-each-ref", "--format=%(refname)", "refs/notes/")) {
+    if (!ref) continue;
+    for (const line of read(ref, "notes", `--ref=${ref}`, "list")) {
+      const [, commit] = line.split(" ");
+      if (commit && changed.has(commit)) noted.add(commit);
+    }
+  }
+  if (noted.size)
+    warn(
+      result,
+      `${noted.size} rewritten commit(s) carry Git notes; the notes stay on the original commit ids and are not copied`,
+    );
+}
+
+/** The commit a remote branch holds now, or undefined when the remote cannot be read. */
+function remoteHead(path: string, remote: string, ref: string): string | undefined {
+  try {
+    const lines = text(path, "ls-remote", remote, ref).split("\n");
+    return lines.map((line) => line.split("\t")).find(([, name]) => name === ref)?.[0] ?? "";
+  } catch {
+    return undefined;
+  }
+}
+
+function quote(value: string): string {
+  return /^[a-zA-Z0-9_./:=-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
+}
+function command(path: string, ...args: string[]): string {
+  return ["git", "-C", path, ...args].map(quote).join(" ");
+}
+
+/** Commands for publishing or undoing a local-only rewrite. */
+function localFollowUp(
+  repository: Repository,
+  branch: string,
+  history: readonly string[],
+  result: RewriteResult,
+): void {
+  const path = repository.path;
+  if (result.recoveryRef)
+    result.restoreCommand = command(
+      path,
+      "update-ref",
+      branch,
+      result.recoveryRef,
+      result.rewritten,
+    );
+  // `@{upstream}` rejects a full ref name, so the tracking ref is read here.
+  const [remote, ref, tracking] = text(
+    path,
+    "for-each-ref",
+    "--format=%(upstream:remotename)%09%(upstream:remoteref)%09%(upstream)",
+    branch,
+  ).split("\t");
+  // "." means the upstream is a local branch, so there is nothing to publish to.
+  if (!remote || remote === "." || !ref?.startsWith("refs/heads/") || !tracking) return;
+  if (!text(path, "for-each-ref", "--format=%(objectname)", tracking)) {
+    warn(result, `No publish command: the tracking ref of ${branch} is missing; fetch first`);
+    return;
+  }
+  const upstream = oid(path, tracking);
+  const pushUrls = text(path, "remote", "get-url", "--push", "--all", remote).split("\n");
+  if (pushUrls.length !== 1 || !matchesRepository(pushUrls[0] ?? "", repository.url)) return;
+  // A lease on a commit outside the rewritten history would discard the upstream's own commits.
+  if (!history.includes(upstream)) {
+    warn(result, `No publish command: the upstream of ${branch} has commits this branch lacks`);
+    return;
+  }
+  const unpublished = Number(text(path, "rev-list", "--count", `${upstream}..${result.original}`));
+  if (unpublished)
+    warn(
+      result,
+      `${unpublished} commit(s) of ${branch} are not in its upstream yet; the publish command publishes them too`,
+    );
+  result.publishCommand = command(
+    path,
+    "push",
+    `--force-with-lease=${ref}:${upstream}`,
+    remote,
+    `${result.rewritten}:${ref}`,
+  );
 }
 
 /**
@@ -242,6 +422,7 @@ export function rewriteRepository(repository: Repository, options: RewriteOption
     throw new Error("Repository worktree must be clean before rewrite");
   let upstreamRemote = "",
     upstreamRef = "",
+    upstreamPushUrl = "",
     expectedUpstream = "";
   if (!options.noPush) {
     [upstreamRemote, upstreamRef] = text(
@@ -272,6 +453,7 @@ export function rewriteRepository(repository: Repository, options: RewriteOption
     const pushUrls = text(path, "remote", "get-url", "--push", "--all", upstreamRemote).split("\n");
     if (pushUrls.length !== 1 || githubIdentity(pushUrls[0]) !== githubIdentity(repository.url))
       throw new Error("Push URL differs from authorized repository");
+    upstreamPushUrl = pushUrls[0];
   }
   // A dry run never pushes, so it does not need the backup remote authorized.
   if (options.backupRemote && !(options.dryRun && !options.validateOnly))
@@ -283,39 +465,60 @@ export function rewriteRepository(repository: Repository, options: RewriteOption
     changedCommits: 0,
     invalidatedSignatures: 0,
   };
+  if (namesOtherRepository(path, repository.url)) {
+    const mismatch = `No GitHub remote of ${path} matches ${repository.url}`;
+    if (!options.dryRun) throw new Error(`${mismatch}; refusing rewrite`);
+    warn(result, `${mismatch}; --apply would be refused`);
+  }
+  const leftover = text(
+    path,
+    "for-each-ref",
+    "--format=%(refname)",
+    "refs/coauthor-trailer-cleaner/",
+  );
+  if (leftover)
+    warn(
+      result,
+      `Refs from earlier runs still keep original commits and their trailers reachable: ${leftover.split("\n").join(", ")}`,
+    );
   if (options.validateOnly) return result;
+  const history = text(path, "rev-list", "--reverse", "--topo-order", original).split("\n");
+  const originals = readCommits(path, history);
+  const extended = history.filter((_commit, index) =>
+    hasExtendedTrailer(messageOf(originals[index]), options.targets),
+  );
+  if (extended.length)
+    warn(
+      result,
+      `${extended.length} commit(s) have a line that starts with a targeted trailer and continues; such lines are left unchanged: ${extended.slice(0, 5).join(", ")}`,
+    );
   if (options.dryRun) {
     // Compute the transformation in memory: hash-object without -w writes nothing.
     const mapping = new Map<string, string>();
-    for (const commit of text(path, "rev-list", "--reverse", "--topo-order", original).split(
-      "\n",
-    )) {
-      const raw = git(path, ["cat-file", "commit", commit]);
-      const transformed = transformCommit(raw, mapping, options.targets);
+    const changedCommits = new Set<string>();
+    history.forEach((commit, index) => {
+      const raw = originals[index];
+      const transformed = transform(commit, raw, mapping, options.targets);
       const changed = !transformed.bytes.equals(raw);
-      mapping.set(
-        commit,
-        changed
-          ? git(path, ["hash-object", "-t", "commit", "--stdin"], transformed.bytes)
-              .toString("ascii")
-              .trim()
-          : commit,
-      );
+      mapping.set(commit, changed ? hashCommit(path, commit, transformed.bytes, false) : commit);
       result.commits++;
-      if (changed) result.changedCommits++;
+      if (changed) {
+        result.changedCommits++;
+        changedCommits.add(commit);
+      }
       result.invalidatedSignatures += transformed.invalidatedSignatures;
-    }
+    });
+    warnAboutNotes(path, changedCommits, result);
     return result;
   }
   // Scan first: a no-op apply must not create recovery/transaction refs or push.
   const scanned = new Map<string, string>();
-  const unchanged = text(path, "rev-list", "--reverse", "--topo-order", original)
-    .split("\n")
-    .every((commit) => {
-      const raw = git(path, ["cat-file", "commit", commit]);
-      scanned.set(commit, commit);
-      return transformCommit(raw, scanned, options.targets).bytes.equals(raw);
-    });
+  const unchanged = history.every((commit, index) => {
+    scanned.set(commit, commit);
+    return transform(commit, originals[index], scanned, options.targets).bytes.equals(
+      originals[index],
+    );
+  });
   if (unchanged) {
     result.commits = scanned.size;
     result.nothingToChange = true;
@@ -344,103 +547,144 @@ export function rewriteRepository(repository: Repository, options: RewriteOption
       `create ${recovery} ${original}`,
       `create ${transaction} ${original}`,
     ]);
-    if (options.backupRemote) {
-      git(path, ["push", "--", options.backupRemote, `${original}:${recovery}`]);
-      result.backupRemoteRetained = options.backupRemote;
-    }
-    const mapping = new Map<string, string>();
-    // Earliest rewritten originals: every ref reaching a rewritten commit reaches one of these.
-    const exposed: string[] = [];
-    const history = text(path, "rev-list", "--reverse", "--topo-order", original).split("\n");
-    for (const commit of history) {
-      const raw = git(path, ["cat-file", "commit", commit]);
-      const transformed = transformCommit(raw, mapping, options.targets);
-      const rewritten = transformed.bytes.equals(raw)
-        ? commit
-        : git(path, ["hash-object", "-t", "commit", "-w", "--stdin"], transformed.bytes)
-            .toString("ascii")
-            .trim();
-      if (tree(path, commit) !== tree(path, rewritten))
-        throw new Error(`Tree mismatch; retained ${recovery}`);
-      if (rewritten !== commit && parents(raw).every((parent) => mapping.get(parent) === parent))
-        exposed.push(commit);
-      mapping.set(commit, rewritten);
-      result.commits++;
-      if (rewritten !== commit) result.changedCommits++;
-      result.invalidatedSignatures += transformed.invalidatedSignatures;
-    }
-    const rewritten = mapping.get(original);
-    if (!rewritten) throw new Error("Missing rewritten HEAD");
-    // Verify before any ref moves so a failure never reaches the branch or remote.
-    for (const commit of mapping.values()) {
-      const raw = git(path, ["cat-file", "commit", commit]);
-      const message = raw.subarray(raw.indexOf(Buffer.from("\n\n")) + 2);
-      if (!cleanMessage(message, options.targets).equals(message))
-        throw new Error("Target verification failed; recovery refs retained");
-    }
-    result.rewritten = rewritten;
-    assertState(original);
-    guard.update([
-      `verify ${recovery} ${original}`,
-      `update ${transaction} ${rewritten} ${original}`,
-      `update ${branch} ${rewritten} ${original}`,
-    ]);
-    assertState(rewritten);
-    if (!options.noPush) {
-      try {
-        guard.update([
-          `verify ${recovery} ${original}`,
-          `verify ${transaction} ${rewritten}`,
-          `verify ${branch} ${rewritten}`,
-        ]);
-        git(path, [
-          "push",
-          upstreamRemote,
-          `--force-with-lease=${upstreamRef}:${expectedUpstream}`,
-          `${rewritten}:${upstreamRef}`,
-        ]);
-      } catch (error) {
-        assertState(rewritten);
-        if (tree(path, original) !== tree(path, rewritten))
-          throw new Error("Rollback refused: tree mismatch");
-        guard.update([
-          `verify ${recovery} ${original}`,
-          `verify ${transaction} ${rewritten}`,
-          `update ${branch} ${original} ${rewritten}`,
-        ]);
-        throw new Error(
-          `Push failed; restored local branch and retained ${recovery} and ${transaction}`,
-          { cause: error },
-        );
+    try {
+      if (options.backupRemote) {
+        git(path, ["push", "--", options.backupRemote, `${original}:${recovery}`]);
+        result.backupRemoteRetained = options.backupRemote;
       }
-    }
-    assertState(rewritten);
-    // The recovery branch is kept unless explicitly requested otherwise.
-    guard.update([
-      `verify ${branch} ${rewritten}`,
-      ...(options.deleteRecoveryBranch ? [`delete ${recovery} ${original}`] : []),
-      `delete ${transaction} ${rewritten}`,
-    ]);
-    if (options.deleteRecoveryBranch) {
-      delete result.recoveryRef;
-      if (result.backupRemoteRetained) {
+      const mapping = new Map<string, string>();
+      // Earliest rewritten originals: every ref reaching a rewritten commit reaches one of these.
+      const exposed: string[] = [];
+      for (const [index, commit] of history.entries()) {
+        const raw = originals[index];
+        const transformed = transform(commit, raw, mapping, options.targets);
+        const rewritten = transformed.bytes.equals(raw)
+          ? commit
+          : hashCommit(path, commit, transformed.bytes, true);
+        if (rewritten !== commit && parents(raw).every((parent) => mapping.get(parent) === parent))
+          exposed.push(commit);
+        mapping.set(commit, rewritten);
+        result.commits++;
+        if (rewritten !== commit) result.changedCommits++;
+        result.invalidatedSignatures += transformed.invalidatedSignatures;
+      }
+      const rewritten = mapping.get(original);
+      if (!rewritten) throw new Error("Missing rewritten HEAD");
+      // Verify before any ref moves so a failure never reaches the branch or remote.
+      // Read back what Git stored, not the bytes computed above.
+      const stored = readCommits(
+        path,
+        history.map((commit) => mapping.get(commit) ?? commit),
+      );
+      const changedCommits = new Set<string>();
+      stored.forEach((raw, index) => {
+        if (treeLine(raw) !== treeLine(originals[index])) throw new Error("Tree mismatch");
+        const message = messageOf(raw);
+        if (!cleanMessage(message, options.targets).equals(message))
+          throw new Error("Target verification failed");
+        if (mapping.get(history[index]) !== history[index]) changedCommits.add(history[index]);
+      });
+      warnAboutNotes(path, changedCommits, result);
+      result.rewritten = rewritten;
+      assertState(original);
+      guard.update([
+        `verify ${recovery} ${original}`,
+        `update ${transaction} ${rewritten} ${original}`,
+        `update ${branch} ${rewritten} ${original}`,
+      ]);
+      assertState(rewritten);
+      if (!options.noPush) {
         try {
-          git(path, ["push", "--", result.backupRemoteRetained, `:${recovery}`]);
-          delete result.backupRemoteRetained;
-        } catch {
-          // Reported through backupRemoteRetained; the rewrite itself succeeded.
+          guard.update([
+            `verify ${recovery} ${original}`,
+            `verify ${transaction} ${rewritten}`,
+            `verify ${branch} ${rewritten}`,
+          ]);
+          git(path, [
+            "push",
+            upstreamRemote,
+            `--force-with-lease=${upstreamRef}:${expectedUpstream}`,
+            `${rewritten}:${upstreamRef}`,
+          ]);
+        } catch (error) {
+          // A lost connection can report a failure for a push the server accepted.
+          // Ask where the push went; the remote's fetch URL may be somewhere else.
+          const published = remoteHead(path, upstreamPushUrl, upstreamRef);
+          if (published === rewritten)
+            warn(result, "git push reported a failure, but the remote holds the rewritten commit");
+          else {
+            try {
+              assertState(rewritten);
+              if (tree(path, original) !== tree(path, rewritten))
+                throw new Error("Rollback refused: tree mismatch");
+              guard.update([
+                `verify ${recovery} ${original}`,
+                `verify ${transaction} ${rewritten}`,
+                `update ${branch} ${original} ${rewritten}`,
+              ]);
+            } catch (rollbackError) {
+              throw new Error(
+                rollbackError instanceof Error ? rollbackError.message : String(rollbackError),
+                { cause: error },
+              );
+            }
+            const unknown =
+              published === undefined
+                ? `; the remote state is unknown, check it with ${command(path, "ls-remote", upstreamRemote, upstreamRef)} before pulling`
+                : "";
+            throw new Error(
+              `Push failed; restored local branch and retained ${recovery} and ${transaction}${unknown}`,
+              { cause: error },
+            );
+          }
         }
       }
-    }
-    try {
-      result.residualRefs = residualRefs(path, exposed, [recovery]);
+      assertState(rewritten);
+      // The recovery branch is kept unless explicitly requested otherwise.
+      guard.update([
+        `verify ${branch} ${rewritten}`,
+        ...(options.deleteRecoveryBranch ? [`delete ${recovery} ${original}`] : []),
+        `delete ${transaction} ${rewritten}`,
+      ]);
+      if (options.deleteRecoveryBranch) {
+        delete result.recoveryRef;
+        if (result.backupRemoteRetained) {
+          try {
+            git(path, ["push", "--", result.backupRemoteRetained, `:${recovery}`]);
+            delete result.backupRemoteRetained;
+          } catch {
+            // Reported through backupRemoteRetained; the rewrite itself succeeded.
+          }
+        }
+      }
+      try {
+        result.residualRefs = residualRefs(path, exposed, [recovery]);
+      } catch (error) {
+        // The rewrite is complete; failing to enumerate leftovers must not report it as failed.
+        warn(
+          result,
+          `Could not check for residual refs (${error instanceof Error ? error.message : String(error)}); inspect refs that contain the original commits`,
+        );
+      }
+      if (options.noPush) {
+        try {
+          localFollowUp(repository, branch, history, result);
+        } catch (error) {
+          warn(
+            result,
+            `Could not prepare the follow-up commands (${error instanceof Error ? error.message : String(error)})`,
+          );
+        }
+      }
+      return result;
     } catch (error) {
-      // The rewrite is complete; failing to enumerate leftovers must not report it as failed.
-      result.warnings = [
-        `Could not check for residual refs (${error instanceof Error ? error.message : String(error)}); inspect refs that contain the original commits`,
-      ];
+      // Both refs exist from here on, so every failure has to say where they are.
+      const message = error instanceof Error ? error.message : String(error);
+      if (message.includes(recovery) && message.includes(transaction)) throw error;
+      throw new Error(`${message} (retained recovery ${recovery} and transaction ${transaction})`, {
+        cause: error instanceof Error ? error.cause : undefined,
+      });
     }
-    return result;
   } finally {
     guard.close();
   }

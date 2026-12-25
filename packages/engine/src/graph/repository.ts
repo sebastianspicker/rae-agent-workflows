@@ -1,5 +1,5 @@
 /** Projects repository source files and references into graph records. */
-import { dirname, extname, relative, resolve } from "node:path";
+import { dirname, extname, posix, relative, resolve } from "node:path";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import {
@@ -99,7 +99,8 @@ function literalReferences(path: string, text: string, fileSet: ReadonlySet<stri
   const refs = new Set<string>();
   const patterns = [
     "(?:from\\s+|import\\s*\\(|require\\s*\\(|source\\s+|\\.\\s+)[\"']([^\"']+)[\"']",
-    '\\[[^\\]]*\\]\\(([^)\\s]+)(?:\\s+"[^"]*")?\\)',
+    // Bounded, and no "[" inside the text, so unclosed brackets cannot cause quadratic scans.
+    '\\[[^\\[\\]\\n]{0,1000}\\]\\(([^)\\s]{1,2000})(?:\\s+"[^"\\n]{0,1000}")?\\)',
     "[\"']((?:\\.\\.?\\/|\\/)?[A-Za-z0-9_.-]+(?:\\/[A-Za-z0-9_.-]+)+)[\"']",
   ];
   for (const pattern of patterns) {
@@ -159,9 +160,12 @@ for rel in json.load(sys.stdin):
  vals=[]
  for n in ast.walk(tree):
   if isinstance(n,ast.Import): vals += [a.name for a in n.names]
-  elif isinstance(n,ast.ImportFrom) and n.module:
-   vals.append('.'*n.level+n.module)
-   vals += ['.'*n.level+n.module+'.'+a.name for a in n.names if a.name != '*']
+  elif isinstance(n,ast.ImportFrom):
+   base='.'*n.level+(n.module or '')
+   if n.module:
+    vals.append(base)
+    base+='.'
+   vals += [base+a.name for a in n.names if a.name != '*']
  out[rel]=vals
 print(json.dumps(out,sort_keys=True))`;
   const proc = spawnSync(process.env.RAE_PYTHON_BIN || "python3", ["-B", "-c", script, root], {
@@ -192,6 +196,12 @@ function pythonReferenceMap(parsed: unknown, fileSet: ReadonlySet<string>): Pyth
 
 function pythonModuleCandidates(path: string, module: string): string[] {
   const bare = module.replace(/^\.+/, "").replaceAll(".", "/");
+  const level = module.length - module.replace(/^\.+/, "").length;
+  if (level > 0) {
+    // One dot is the file's own package; each further dot goes one directory up.
+    const base = posix.join(dirname(path), "../".repeat(level - 1), bare);
+    return [`${base}.py`, posix.join(base, "__init__.py")];
+  }
   return [
     `${bare}.py`,
     `${bare}/__init__.py`,

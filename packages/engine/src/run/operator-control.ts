@@ -1,15 +1,9 @@
 /** Durable, run-scoped control and approval records for local operator surfaces. */
 import { createHash } from "node:crypto";
-import {
-  closeSync,
-  existsSync,
-  mkdirSync,
-  openSync,
-  readdirSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { getRunDir, readJson, writeJson } from "./state.js";
+import { writeExclusiveFileAtomic } from "../primitives/atomic-file.js";
 import { acquireExclusiveLock } from "../primitives/stale-lock.js";
 import { badInput } from "../primitives/errors.js";
 import type { ArtifactsOperatorCheckpoint, ArtifactsOperatorControl } from "@rae/contracts";
@@ -226,17 +220,12 @@ export function createCheckpoint(
     requested_by: "rae-autonomous-runtime",
     requested_at: new Date().toISOString(),
   };
-  // Creation is exclusive: a concurrent caller obtains the already-created
-  // record instead of inventing a competing checkpoint identity.
-  let fd: number | null | undefined;
+  // Creation is exclusive and atomic: a concurrent caller obtains the already-created record
+  // instead of inventing a competing checkpoint identity, and no reader sees a partial file.
   try {
-    fd = openSync(path, "wx", 0o600);
-    writeFileSync(fd, `${JSON.stringify(checkpoint, null, 2)}\n`, "utf8");
-    closeSync(fd);
-    fd = null;
+    writeExclusiveFileAtomic(path, `${JSON.stringify(checkpoint, null, 2)}\n`);
     return checkpoint as ArtifactsOperatorCheckpoint;
   } catch (error) {
-    if (fd !== undefined && fd !== null) closeSync(fd);
     if (error instanceof Error && "code" in error && error.code === "EEXIST") {
       const raced = readJson(path, null) as ArtifactsOperatorCheckpoint | null;
       if (raced) return raced;
@@ -290,6 +279,10 @@ export function resolveCheckpoint(
           `checkpoint ${checkpoint.checkpoint_id} already has a conflicting terminal decision`,
         );
       }
+      // Repeating a decision must not reopen a run that has moved on. A run still waiting here was
+      // interrupted between the two writes below, so it gets its status now.
+      if (readOperatorControl(runId, root).waiting_checkpoint_id !== checkpoint.checkpoint_id)
+        return checkpoint;
     } else {
       const resolvedAt = new Date().toISOString();
       resolved = {

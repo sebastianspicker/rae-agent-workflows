@@ -15,7 +15,8 @@ import { basename, resolve } from "node:path";
 import { loadWorkflow, validateWorkflow, workflowDigest } from "./workflow-contract.js";
 import { workflowsRoot } from "../primitives/installation-paths.js";
 import { registeredWorktreeRoots } from "../primitives/git-worktrees.js";
-import { acquireExclusiveLock } from "../primitives/stale-lock.js";
+import { acquireExclusiveLock, lockOwnerAlive } from "../primitives/stale-lock.js";
+import { readOperatorControl } from "../run/operator-control.js";
 import type { WorkflowContract } from "./workflow-contract.js";
 
 export const DEFAULT_WORKFLOW_PATH = resolve(workflowsRoot, "graph-native-default.workflow.json");
@@ -91,13 +92,21 @@ function assertNoActiveRun(projectRoot: string): void {
     } catch {
       throw httpError("workflow revisions are immutable while run state is unreadable", 409);
     }
-    if (
-      typeof runId === "string" &&
-      /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(runId) &&
-      existsSync(resolve(worktree, ".pipeline", "runs", runId, "autonomous.lock"))
-    ) {
+    if (typeof runId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(runId)) continue;
+    // A lock on another host, or one that cannot be read, counts as alive.
+    if (lockOwnerAlive(resolve(worktree, ".pipeline", "runs", runId, "autonomous.lock")))
       throw httpError("workflow revisions are immutable while a run is active", 409);
+    let status: unknown;
+    try {
+      status = readOperatorControl(runId, worktree).status;
+    } catch {
+      throw httpError("workflow revisions are immutable while run state is unreadable", 409);
     }
+    if (status === "waiting")
+      throw httpError(
+        `workflow revisions are immutable while run ${runId} is waiting; decide or stop it first`,
+        409,
+      );
   }
 }
 

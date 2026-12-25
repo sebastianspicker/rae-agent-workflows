@@ -39,7 +39,7 @@ import {
 } from "./experiment-statistics.js";
 
 /** Bump when estimators, missingness policy or multiplicity semantics change. */
-export const EXPERIMENT_ANALYSIS_IMPLEMENTATION = "rae-experiment-analysis/2.0.0";
+export const EXPERIMENT_ANALYSIS_IMPLEMENTATION = "rae-experiment-analysis/2.1.0";
 
 export interface AggregateInput {
   experiment: ExperimentsExperimentV1;
@@ -436,10 +436,78 @@ export function decideVerdict(
       : status === "refuted"
         ? "significant in the opposite direction"
         : "not significant";
+  const degenerate =
+    comparison.unit === "task" && comparison.difference.ci_low === comparison.difference.ci_high
+      ? " The task-level CI is degenerate because all task differences are equal; its zero width is not evidence of certainty."
+      : "";
   return {
     status,
     ...base,
-    rationale: `${hypothesis.treatment_arm} minus ${hypothesis.control_arm} on ${metrics.primary} (${hypothesis.expected} expected) is ${outcome}: n=${comparison.n}, estimate ${signed(estimate)}, CI ${interval} (bootstrap, alpha=${alpha}), adjusted p=${adjusted}.${mdeText}`,
+    rationale: `${hypothesis.treatment_arm} minus ${hypothesis.control_arm} on ${metrics.primary} (${hypothesis.expected} expected) is ${outcome}: n=${comparison.n}, estimate ${signed(estimate)}, CI ${interval} (bootstrap, alpha=${alpha}), adjusted p=${adjusted}.${mdeText}${degenerate}`,
+  };
+}
+
+export interface AttainableSignificance {
+  unit: "task" | "trial";
+  units: number;
+  comparisons: number;
+  alpha: number;
+  smallest_adjusted_p: number;
+}
+
+function binomial(n: number, k: number): number {
+  let result = 1;
+  for (let i = 1; i <= k; i++) result *= (n - k + i) / i;
+  return result;
+}
+
+/**
+ * The smallest adjusted p-value that the primary comparison could reach if every planned trial
+ * completed and the arms were perfectly separated. Depends on the design only, not on outcomes.
+ */
+export function attainableSignificance(
+  experiment: ExperimentsExperimentV1,
+  tasks: readonly ExperimentsTaskSuiteV1DefsTask[],
+): AttainableSignificance {
+  const { primary, secondary = [] } = experiment.metrics;
+  const unit = experiment.analysis.unit ?? "task";
+  const eligible = new Set(
+    tasks
+      .filter((task) => primary !== "seeded_defects_shipped" || task.seeded_defects?.length)
+      .map((task) => task.task_id),
+  );
+  const planned = planTrials({ experiment, tasks: [...tasks] }).filter((trial) =>
+    eligible.has(trial.task_id),
+  );
+  const ofArm = (armId: string) => planned.filter((trial) => trial.arm_id === armId);
+  const treatment = ofArm(experiment.hypothesis.treatment_arm);
+  const control = ofArm(experiment.hypothesis.control_arm);
+  const samples = experiment.analysis.permutation_samples ?? 10000;
+  let units: number;
+  let smallest: number;
+  if (experiment.design.paired === false) {
+    units = Math.min(treatment.length, control.length);
+    const splits = binomial(treatment.length + control.length, units);
+    const extreme = treatment.length === control.length ? 2 : 1;
+    smallest = Math.max(1 / (samples + 1), extreme / splits);
+  } else {
+    const controlled = new Set(control.map((trial) => `${trial.task_id}#${trial.repetition}`));
+    const pairs = treatment.filter((trial) =>
+      controlled.has(`${trial.task_id}#${trial.repetition}`),
+    );
+    units = unit === "task" ? new Set(pairs.map((trial) => trial.task_id)).size : pairs.length;
+    // Sign flips are enumerated up to 16 pairs and sampled above; McNemar is always exact.
+    const exact = units <= 16 || (unit === "trial" && isProportionMetric(primary));
+    smallest = exact ? 2 ** (1 - units) : 1 / (samples + 1);
+  }
+  const comparisons = (experiment.arms.length - 1) * new Set([primary, ...secondary]).size;
+  const factor = (experiment.analysis.correction ?? "holm") === "holm" ? comparisons : 1;
+  return {
+    unit,
+    units,
+    comparisons,
+    alpha: experiment.analysis.alpha,
+    smallest_adjusted_p: units < 2 ? 1 : Math.min(1, factor * smallest),
   };
 }
 
@@ -669,7 +737,15 @@ export function aggregateExperiment(input: AggregateInput): ExperimentsExperimen
         });
       }
   const verdict = decideVerdict(experiment, comparisons, alpha);
-  const primaryRows = taskResults.filter((row) => row.metric === primary);
+  // A task without seeded defects has no value for that metric; it is not a missing outcome.
+  const defectFree = new Set(
+    primary === "seeded_defects_shipped"
+      ? tasks.filter((task) => !task.seeded_defects?.length).map((task) => task.task_id)
+      : [],
+  );
+  const primaryRows = taskResults.filter(
+    (row) => row.metric === primary && !defectFree.has(row.task_id),
+  );
   if (
     input.plannedTrialIds.length !==
       tasks.length * experiment.arms.length * experiment.design.repetitions ||

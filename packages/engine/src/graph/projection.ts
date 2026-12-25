@@ -30,16 +30,17 @@ function graphSource(
   repositoryId: string,
   runId: string | null,
   runDir: string | null,
+  treeDigest: string,
 ): ProjectionSource {
   const sourceRef =
     runDir && existsSync(resolve(runDir, "request.json"))
       ? relative(root, resolve(runDir, "request.json"))
-      : "README.md";
+      : `git:${treeDigest}`;
   return {
     repositoryId,
     runId,
     sourceRef,
-    sourceHash: sourceDigest(root, sourceRef),
+    sourceHash: sourceRef.startsWith("git:") ? sha256(sourceRef) : sourceDigest(root, sourceRef),
     time: transactionTime(root, runDir),
   };
 }
@@ -75,6 +76,7 @@ function graphProjectionContext(
     identity.repositoryId,
     hasRun ? selectedRun : null,
     hasRun ? runDir : null,
+    snapshot.treeDigest,
   );
   return { selectedRun, runDir, hasRun, outputDir, source };
 }

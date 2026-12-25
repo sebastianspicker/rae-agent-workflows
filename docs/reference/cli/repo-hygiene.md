@@ -34,7 +34,13 @@ recovery data when concurrent state changes, and compare-and-swap verifies the
 final atomic cleanup. Recovery refs live under
 `refs/coauthor-trailer-cleaner/recovery/<suffix>`, and refs that still
 contain rewritten commits are listed after a run. Push is opt-in; the backup is
-pushed only with `--allow-backup-push` or when pushing is enabled.
+pushed only with `--allow-backup-push` or when pushing is enabled. Pushing is
+enabled by `--push`, and also by `defaults.noPush: false` in a config file.
+
+`--apply` is refused when the checkout has GitHub remotes and none matches the
+given URL. After a local rewrite of a branch with a matching upstream, the
+cleaner prints the leased push command and the command that restores the branch
+from the recovery ref.
 
 ## Verification smoke path
 

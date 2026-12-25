@@ -32,9 +32,10 @@ function effectiveTheme(): OperatorTheme {
 function syncToggle(toggle: HTMLElement): void {
   const theme = effectiveTheme();
   toggle.setAttribute("aria-pressed", String(theme === "dark"));
+  // The page background is a token; reading it back keeps the browser chrome in step.
   document
     .querySelector('meta[name="theme-color"]')
-    ?.setAttribute("content", theme === "dark" ? "#0e171c" : "#f2f5f6");
+    ?.setAttribute("content", getComputedStyle(document.documentElement).backgroundColor);
 }
 
 export function bindThemeToggle(): void {

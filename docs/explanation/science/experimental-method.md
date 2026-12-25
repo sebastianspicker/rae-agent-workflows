@@ -1,7 +1,7 @@
 ---
 status: stable
 owner: science
-last_reviewed: 2026-10-08
+last_reviewed: 2026-12-25
 source_of_truth: editorial
 evidence_links: ../../reference/contracts/experiments-v1.md
 ---
@@ -169,14 +169,16 @@ small true effect needs many more pairs than a large one. The same bound
 applies to the sign-flip permutation test: with m non-zero differences the
 smallest p-value is 2 x 0.5^m.
 
-The smoke designs under `experiments/` have 12 matched pairs (four tasks and
-three repetitions) or 6 (two tasks and three repetitions). They check that the
-machinery works. They are not sized to detect a modest effect. For a real
-question, set `minimum_detectable_effect` to the smallest difference that would
-matter, estimate the discordant rate from a pilot, and raise repetitions or
-add tasks before the preregistered run. Adding repetitions of the same tasks
-reduces run-to-run noise but not task sampling noise; only more tasks widen
-what the result can say.
+Under the default task unit, m is the number of tasks, not of trials, and Holm
+correction multiplies the smallest p-value by the number of comparisons. With
+four comparisons and alpha 0.05 a design needs at least eight tasks. The smoke
+designs under `experiments/` have four or two independent units, so their
+smallest adjusted p-values are 0.5 and 1: they check that the machinery works
+and can only be `inconclusive` or `not-evaluated`. `validate` and `plan` print
+this bound. For a real question, set `minimum_detectable_effect` to the
+smallest difference that would matter and add independent tasks before the
+preregistered run. Adding repetitions of the same tasks reduces run-to-run
+noise but not task sampling noise, and does not lower the task-level bound.
 
 ## Failure-layer labels
 

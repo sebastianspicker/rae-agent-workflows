@@ -41,7 +41,9 @@ export async function main(args: string[]): Promise<number> {
     );
   return 0;
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// A symlinked entry point must still run, and import.meta.url names the real file.
+const entry = process.argv[1];
+if (entry && existsSync(entry) && import.meta.url === pathToFileURL(realpathSync(entry)).href) {
   try {
     process.exitCode = await main(process.argv.slice(2));
   } catch (error) {

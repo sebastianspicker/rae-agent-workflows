@@ -1,6 +1,6 @@
 /** Renders and controls the authenticated workflow registry editor. */
 import { api, showError, showToast } from "./api.js";
-import { formatDateTime } from "./format.js";
+import { formatDateTime, isActiveRun } from "./format.js";
 import { currentRun, elements, state } from "./state.js";
 import type { WorkflowDefinition, WorkflowEdge, WorkflowNode, WorkflowRecord } from "./types.js";
 
@@ -32,10 +32,12 @@ type Positions = Map<string, Position>;
 const SVG_NS = "http://www.w3.org/2000/svg";
 const NODE_WIDTH = 130;
 const NODE_HEIGHT = 60;
-const COLUMN_PITCH = 220;
-const ROW_PITCH = 92;
-const GRAPH_MARGIN_X = 20;
-const GRAPH_MARGIN_Y = 24;
+// Layers run top to bottom; the gap between two rows carries the edges that go around nodes.
+const COLUMN_PITCH = 150;
+const ROW_PITCH = 100;
+const LANE_PITCH = 10;
+const GRAPH_MARGIN_X = 24;
+const GRAPH_MARGIN_Y = 40;
 // Plex Mono advances 0.6 em: 12 px ids and 10 px badges inside the node's 8 px padding.
 const NODE_ID_CHARACTERS = 15;
 const NODE_BADGE_CHARACTERS = 18;
@@ -71,6 +73,7 @@ function setDraftDefinition(
     definition.revision = latest + 1;
   }
   if (!state.workflow) throw new Error("no workflow is selected");
+  state.workflowDirty = true;
   state.workflow.workflow = structuredClone(definition);
   elements["workflow-definition"].value = JSON.stringify(definition, null, 2);
   if (render) renderWorkflow();
@@ -95,7 +98,7 @@ function selectedEdge(
 function updateWorkflowView(view: string): void {
   state.workflowView = view;
   for (const [name, panelId] of Object.entries(WORKFLOW_VIEW_PANELS)) {
-    elements[`workflow-view-${name}`].setAttribute("aria-selected", String(name === view));
+    elements[`workflow-view-${name}`].setAttribute("aria-pressed", String(name === view));
     elements[panelId].hidden = name !== view;
   }
 }
@@ -152,7 +155,7 @@ function renderInspector(definition: WorkflowDefinition): void {
   elements["workflow-node-checkpoint-field"].hidden = node?.kind !== "checkpoint";
   elements["workflow-node-ownership"].checked = node?.ownership_plan === true;
   elements["workflow-inspector-help"].textContent = node
-    ? `Editing ${node.id}. Use Delete to remove the selected node or edge, and connect two selected nodes in the structured list.`
+    ? `Editing ${node.id}. Press Delete in the node or edge list to remove the selected one, and connect two selected nodes in the structured list.`
     : "Add a node to begin structured workflow authoring.";
 }
 
@@ -180,6 +183,8 @@ function updateExpertMode(definition: WorkflowDefinition): void {
   for (const control of elements["workflow-structured-controls"].querySelectorAll<
     HTMLInputElement | HTMLButtonElement | HTMLSelectElement | HTMLTextAreaElement
   >("button, input, select, textarea")) {
+    // Giving up a wait changes nothing, so it is never locked.
+    if (control.id === "workflow-propose-stop") continue;
     control.disabled = expert || mutationLocked();
   }
   elements["workflow-version-help"].textContent = expert
@@ -330,25 +335,55 @@ function groupedLayers(vertices: GraphVertex[], depth: Map<string, number>): Lay
   return layers;
 }
 
+interface Route {
+  side: "left" | "right";
+  lane: number;
+}
+
 function renderGraph(definition: WorkflowDefinition): void {
   const graph = elements["workflow-graph-content"];
   graph.replaceChildren();
   const { vertices, edges, layers } = topology(definition);
-  setGraphViewBox(layers);
-  const positions = graphPositions(layers);
-  const paths = renderEdges(graph, edges, positions);
-  renderNodes(graph, vertices, positions);
-  // Labels follow the nodes so their halos sit above every box and line they cross.
-  for (const [edgeRecord, path, from, to] of paths) {
-    graph.append(edgeLabel(edgeRecord, path, from, to));
+  const routes = detourRoutes(edges, layers);
+  const lanes = (side: Route["side"]) =>
+    Math.max(0, ...[...routes.values()].filter((r) => r.side === side).map((r) => r.lane + 1));
+  const perRow = Math.max(1, ...[...layers.values()].map((layer) => layer.length));
+  const rowWidth = perRow * COLUMN_PITCH - (COLUMN_PITCH - NODE_WIDTH);
+  const left = GRAPH_MARGIN_X + lanes("left") * LANE_PITCH;
+  const right = left + rowWidth;
+  const depth = Math.max(0, ...layers.keys());
+  setGraphViewBox(
+    right + lanes("right") * LANE_PITCH + GRAPH_MARGIN_X,
+    GRAPH_MARGIN_Y * 2 + depth * ROW_PITCH + NODE_HEIGHT,
+  );
+  const positions = graphPositions(layers, left, rowWidth);
+  const selected = selectedEdge(definition);
+  const labels: SVGTextElement[] = [];
+  for (const edgeRecord of edges) {
+    const from = positions.get(edgeRecord.from);
+    const to = positions.get(edgeRecord.to);
+    if (!from || !to) continue;
+    const isSelected =
+      selected?.from === edgeRecord.from &&
+      selected.to === edgeRecord.to &&
+      selected.type === edgeRecord.type;
+    const route = routes.get(edgeRecord);
+    const lane = route
+      ? route.side === "left"
+        ? left - (route.lane + 1) * LANE_PITCH
+        : right + (route.lane + 1) * LANE_PITCH
+      : null;
+    const drawn = drawEdge(from, to, lane, route?.lane ?? 0);
+    graph.append(edgePath(edgeRecord, drawn.path, isSelected));
+    if (isSelected || edgeRecord.type === "condition")
+      labels.push(edgeLabel(edgeRecord, drawn.label));
   }
+  renderNodes(graph, vertices, positions);
+  // Labels follow the nodes so their halos sit above every line they cross.
+  graph.append(...labels);
 }
 
-function setGraphViewBox(layers: Layers): void {
-  const maximumRows = Math.max(1, ...[...layers.values()].map((layer) => layer.length));
-  const maximumDepth = Math.max(0, ...layers.keys());
-  const width = Math.max(640, GRAPH_MARGIN_X * 2 + maximumDepth * COLUMN_PITCH + NODE_WIDTH);
-  const height = Math.max(250, maximumRows * ROW_PITCH + 45);
+function setGraphViewBox(width: number, height: number): void {
   const svg = elements["workflow-graph"];
   svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
   // Draw at 1:1 so labels keep their size; the surrounding .graph-scroll scrolls instead.
@@ -356,96 +391,79 @@ function setGraphViewBox(layers: Layers): void {
   svg.style.setProperty("--graph-height", `${height}px`);
 }
 
-function graphPositions(layers: Layers): Positions {
+function graphPositions(layers: Layers, left: number, rowWidth: number): Positions {
   const positions: Positions = new Map();
   for (const [layerIndex, layer] of layers) {
-    layer.forEach((node, row) => {
+    const inset = (rowWidth - (layer.length * COLUMN_PITCH - (COLUMN_PITCH - NODE_WIDTH))) / 2;
+    layer.forEach((node, column) => {
       positions.set(node.id, {
-        x: GRAPH_MARGIN_X + layerIndex * COLUMN_PITCH,
-        y: GRAPH_MARGIN_Y + row * ROW_PITCH,
+        x: left + inset + column * COLUMN_PITCH,
+        y: GRAPH_MARGIN_Y + layerIndex * ROW_PITCH,
       });
     });
   }
   return positions;
 }
 
-type DrawnEdge = [WorkflowEdge, SVGPathElement, Position, Position];
-
-function renderEdges(graph: Element, edges: WorkflowEdge[], positions: Positions): DrawnEdge[] {
-  const drawn: DrawnEdge[] = [];
-  for (const edgeRecord of edges) {
-    const from = positions.get(edgeRecord.from);
-    const to = positions.get(edgeRecord.to);
-    if (!from || !to) continue;
-    const path = edgePath(edgeRecord, from, to);
-    graph.append(path);
-    drawn.push([edgeRecord, path, from, to]);
+/**
+ * Edges that do not lead to the next row get a lane beside the graph, so none passes through a
+ * node. Loops use the left side, everything else the right; lanes are reused once free.
+ */
+function detourRoutes(edges: WorkflowEdge[], layers: Layers): Map<WorkflowEdge, Route> {
+  const rank = new Map<string, number>();
+  for (const [index, layer] of layers) for (const node of layer) rank.set(node.id, index);
+  const spans = edges
+    .map((edge) => ({ edge, from: rank.get(edge.from) ?? 0, to: rank.get(edge.to) ?? 0 }))
+    .filter((span) => span.to !== span.from + 1)
+    .sort((a, b) => Math.min(a.from, a.to) - Math.min(b.from, b.to));
+  const busyUntil: Record<Route["side"], number[]> = { left: [], right: [] };
+  const routes = new Map<WorkflowEdge, Route>();
+  for (const { edge, from, to } of spans) {
+    const side = edge.type === "loop-back" ? "left" : "right";
+    const free = busyUntil[side].findIndex((end) => end < Math.min(from, to));
+    const lane = free < 0 ? busyUntil[side].length : free;
+    busyUntil[side][lane] = Math.max(from, to);
+    routes.set(edge, { side, lane });
   }
-  return drawn;
+  return routes;
 }
 
-function edgePath(edgeRecord: WorkflowEdge, from: Position, to: Position): SVGPathElement {
+function drawEdge(
+  from: Position,
+  to: Position,
+  laneX: number | null,
+  lane: number,
+): { path: string; label: Position } {
+  const start = { x: from.x + NODE_WIDTH / 2, y: from.y + NODE_HEIGHT };
+  const end = { x: to.x + NODE_WIDTH / 2, y: to.y };
+  const gap = ROW_PITCH - NODE_HEIGHT;
+  if (laneX === null) {
+    const bend = gap / 2;
+    return {
+      path: `M${start.x} ${start.y} C${start.x} ${start.y + bend} ${end.x} ${end.y - bend} ${end.x} ${end.y}`,
+      label: { x: (start.x + end.x) / 2, y: (start.y + end.y) / 2 },
+    };
+  }
+  const offset = 8 + (lane % 4) * 6;
+  const entry = end.y - gap + offset;
+  return {
+    path: `M${start.x} ${start.y} V${start.y + offset} H${laneX} V${entry} H${end.x} V${end.y}`,
+    label: { x: end.x + (laneX > end.x ? 40 : -40), y: entry },
+  };
+}
+
+function edgePath(edgeRecord: WorkflowEdge, data: string, selected: boolean): SVGPathElement {
   const edge = document.createElementNS(SVG_NS, "path");
-  edge.setAttribute("class", `workflow-edge workflow-edge--${edgeRecord.type}`);
-  edge.setAttribute("d", edgePathData(edgeRecord.type, from, to));
+  edge.setAttribute(
+    "class",
+    `workflow-edge workflow-edge--${edgeRecord.type}${selected ? " workflow-edge--selected" : ""}`,
+  );
+  edge.setAttribute("d", data);
   return edge;
 }
 
-/** Start, two control points and end of an edge's cubic Bézier. */
-function edgeCurve(type: string, from: Position, to: Position): Position[] {
-  const start = { x: from.x + NODE_WIDTH, y: from.y + NODE_HEIGHT / 2 };
-  const end = { x: to.x, y: to.y + NODE_HEIGHT / 2 };
-  if (type === "loop-back") {
-    const bend = Math.min(from.y, to.y) - 18;
-    return [start, { x: start.x + 25, y: bend }, { x: end.x - 25, y: bend }, end];
-  }
-  const bend = (start.x + end.x) / 2;
-  return [start, { x: bend, y: start.y }, { x: bend, y: end.y }, end];
-}
-
-function edgePathData(type: string, from: Position, to: Position): string {
-  const [start, first, second, end] = edgeCurve(type, from, to);
-  return `M${start.x} ${start.y} C${first.x} ${first.y} ${second.x} ${second.y} ${end.x} ${end.y}`;
-}
-
-function bezierPoint([p0, p1, p2, p3]: Position[], t: number): Position {
-  const u = 1 - t;
-  const at = (key: "x" | "y") =>
-    u * u * u * p0[key] + 3 * u * u * t * p1[key] + 3 * u * t * t * p2[key] + t * t * t * p3[key];
-  return { x: at("x"), y: at("y") };
-}
-
-/** Midpoint of a forward edge by arc length; the highest point of a loop-back arc. */
-function labelPoint(type: string, path: SVGPathElement, from: Position, to: Position): Position {
-  const curve = edgeCurve(type, from, to);
-  if (type === "loop-back") {
-    let apex = bezierPoint(curve, 0.5);
-    for (let step = 0; step <= 20; step += 1) {
-      const point = bezierPoint(curve, step / 20);
-      if (point.y < apex.y) apex = point;
-    }
-    return apex;
-  }
-  try {
-    const length = path.getTotalLength();
-    const point = length > 0 ? path.getPointAtLength(length / 2) : null;
-    if (point && Number.isFinite(point.x) && Number.isFinite(point.y)) {
-      return { x: point.x, y: point.y };
-    }
-  } catch {
-    // Geometry can be unavailable while the panel is not rendered; the curve is symmetric.
-  }
-  return bezierPoint(curve, 0.5);
-}
-
-function edgeLabel(
-  edgeRecord: WorkflowEdge,
-  path: SVGPathElement,
-  from: Position,
-  to: Position,
-): SVGTextElement {
+function edgeLabel(edgeRecord: WorkflowEdge, point: Position): SVGTextElement {
   const label = document.createElementNS(SVG_NS, "text");
-  const point = labelPoint(edgeRecord.type, path, from, to);
   label.setAttribute("class", "workflow-edge-label");
   label.setAttribute("x", String(Math.round(point.x)));
   label.setAttribute("y", String(Math.round(point.y)));
@@ -538,7 +556,21 @@ function structuredTable(caption: string, columns: string[], rows: unknown[][]):
   return table;
 }
 
+let renderedInstances = "";
+
+function instanceSignature(definition: WorkflowDefinition): string {
+  return JSON.stringify([definition.workflow_id, visibleInstances(definition)]);
+}
+
+/** Node instances belong to the selected run, so a new selection redraws the tables. */
+export function renderRunInstances(): void {
+  const definition = state.workflow?.workflow;
+  if (definition && instanceSignature(definition) !== renderedInstances)
+    renderStructure(definition);
+}
+
 function renderStructure(definition: WorkflowDefinition): void {
+  renderedInstances = instanceSignature(definition);
   const instances = visibleInstances(definition);
   elements["workflow-structure"].replaceChildren(
     structuredTable(
@@ -612,10 +644,7 @@ function instanceDecisionLabel(instance: WorkflowInstance): string {
 function mutationLocked(): boolean {
   // The Pages bootstrap is mock-only and must keep its in-memory registry controls explorable.
   if (document.documentElement.dataset.demo === "true") return false;
-  return state.runs.some(
-    (run) =>
-      run.runtime_active || ["running", "waiting", "phase-active"].includes(run.status ?? ""),
-  );
+  return state.runs.some(isActiveRun);
 }
 
 /** Re-applies the registry lock after the run summaries change. */
@@ -637,6 +666,7 @@ function updateMutationControls(): void {
   for (const control of mutationControls()) {
     control.disabled = locked;
   }
+  elements["workflow-propose"].disabled = locked || proposalWait !== null;
   elements["workflow-definition"].readOnly = locked;
   if (locked === registryLocked) return;
   registryLocked = locked;
@@ -711,9 +741,10 @@ function renderWorkflow(): void {
   renderWorkflowBudget(definition);
   renderWorkflowDetails(workflow);
   renderWorkflowHistory(workflow);
+  // The selectors settle which edge is selected, which the graph then draws.
+  renderSelectors(definition);
   renderGraph(definition);
   renderStructure(definition);
-  renderSelectors(definition);
   renderInspector(definition);
   renderLoopSummary(definition);
   updateWorkflowView(state.workflowView);
@@ -721,14 +752,43 @@ function renderWorkflow(): void {
   updateMutationControls();
 }
 
+/** Returns false when unsaved edits exist and the operator wants to keep them. */
+export function discardWorkflowEdits(): boolean {
+  if (state.workflowDirty && !window.confirm("Discard the unsaved workflow edits?")) return false;
+  state.workflowDirty = false;
+  return true;
+}
+
+/** True while the same project and workflow selection is still on screen. */
+function selectionGuard(): () => boolean {
+  const { projectId, workflowGeneration } = state;
+  return () => projectId === state.projectId && workflowGeneration === state.workflowGeneration;
+}
+
+/** A proposal survives a reload of the registry, but not another project or workflow. */
+function proposalGuard(): () => boolean {
+  const { projectId, workflowId } = state;
+  return () => projectId === state.projectId && workflowId === state.workflowId;
+}
+
 async function selectWorkflow(id: string): Promise<void> {
+  state.workflowGeneration += 1;
+  const current = selectionGuard();
+  const { workflow } = await api<{ workflow: WorkflowRecord }>(
+    `${base()}/${encodeURIComponent(id)}`,
+  );
+  // A slower, older answer must not replace a newer selection.
+  if (!current()) return;
+  // Edits made while it loaded belong to the workflow that is still open.
+  if (!discardWorkflowEdits()) return;
+  // Id and definition change together, so a save can never target the other workflow.
   state.workflowId = id;
-  state.workflow = (
-    await api<{ workflow: WorkflowRecord }>(`${base()}/${encodeURIComponent(id)}`)
-  ).workflow;
+  state.workflow = workflow;
+  state.workflowDirty = false;
+  elements["workflow-propose-load"].hidden = true;
   renderWorkflow();
   [...elements["workflow-list"].querySelectorAll("button")].forEach((button) => {
-    button.setAttribute("aria-selected", String(button.dataset.workflowId === id));
+    button.setAttribute("aria-pressed", String(button.dataset.workflowId === id));
   });
 }
 
@@ -748,10 +808,11 @@ export async function loadWorkflows(): Promise<void> {
     ...state.workflows.map((workflow) => {
       const button = document.createElement("button");
       button.type = "button";
-      button.setAttribute("role", "option");
       button.dataset.workflowId = workflow.workflow_id;
       button.textContent = `${workflow.workflow_id} · r${workflow.latest_revision ?? "—"}${workflow.active ? " · active" : ""}`;
-      button.addEventListener("click", () => selectWorkflow(workflow.workflow_id).catch(showError));
+      button.addEventListener("click", () => {
+        if (discardWorkflowEdits()) selectWorkflow(workflow.workflow_id).catch(showError);
+      });
       return button;
     }),
   );
@@ -760,6 +821,7 @@ export async function loadWorkflows(): Promise<void> {
   if (!retained) {
     state.workflowId = null;
     state.workflow = null;
+    state.workflowDirty = false;
   }
   const selected = retained ?? state.workflows[0];
   if (selected) await selectWorkflow(selected.workflow_id);
@@ -851,7 +913,7 @@ function applyInspector(): void {
   }
   node.access = elements["workflow-node-access"].value;
   const failure = elements["workflow-node-failure"].value;
-  if (failure) node.failure_handling = { mode: failure };
+  if (failure) node.failure_handling = { ...node.failure_handling, mode: failure };
   else delete node.failure_handling;
   node.verification = elements["workflow-node-verification"].checked;
   if (node.kind === "checkpoint") {
@@ -859,7 +921,10 @@ function applyInspector(): void {
   } else delete node.mutation_checkpoint;
   node.ownership_plan = elements["workflow-node-ownership"].checked;
   if (node.join === "quorum") {
-    node.quorum = { threshold: Number(elements["workflow-node-quorum"].value || 1) };
+    node.quorum = {
+      ...node.quorum,
+      threshold: Number(elements["workflow-node-quorum"].value || 1),
+    };
   } else delete node.quorum;
   if (node.kind === "loop") {
     const members = elements["workflow-node-loop-members"].value
@@ -867,6 +932,7 @@ function applyInspector(): void {
       .map((value) => value.trim())
       .filter(Boolean);
     node.loop = {
+      ...node.loop,
       mode: elements["workflow-node-loop-mode"].value,
       max_iterations: Number(elements["workflow-node-loop-bound"].value || 1),
       members: members.length ? [...new Set(members)] : [node.id],
@@ -877,6 +943,13 @@ function applyInspector(): void {
 
 async function applyTemplate(name: string): Promise<void> {
   if (!name) return;
+  if (!discardWorkflowEdits()) {
+    elements["workflow-template"].value = "";
+    return;
+  }
+  // The template replaces the draft, which stays unsaved.
+  state.workflowDirty = true;
+  const current = selectionGuard();
   const definition = draftDefinition();
   const result = await api<{ workflow: WorkflowDefinition }>(`${base()}/templates`, {
     method: "POST",
@@ -886,12 +959,15 @@ async function applyTemplate(name: string): Promise<void> {
       revision: (selectedRevision() ?? 0) + 1,
     }),
   });
+  if (!current()) return;
   state.workflowNodeId = result.workflow.entry_node ?? null;
   setDraftDefinition(result.workflow);
   elements["workflow-template"].value = "";
 }
 
 async function analyzeDraft(): Promise<void> {
+  updateWorkflowView("analyze");
+  elements["workflow-analysis-output"].textContent = "Analyzing…";
   const result = await api<unknown>(
     `${base()}/${encodeURIComponent(state.workflowId ?? "")}/analysis`,
     {
@@ -900,56 +976,176 @@ async function analyzeDraft(): Promise<void> {
     },
   );
   elements["workflow-analysis-output"].textContent = JSON.stringify(result, null, 2);
-  updateWorkflowView("analyze");
 }
 
-async function pollProposal(jobId: string): Promise<void> {
-  for (let attempt = 0; attempt < 60; attempt += 1) {
-    const result = await api<{
-      proposal: { state: string; candidate: WorkflowDefinition; error?: string };
-    }>(
-      `${base()}/${encodeURIComponent(state.workflowId ?? "")}/proposals/${encodeURIComponent(jobId)}`,
-    );
-    const proposal = result.proposal;
-    if (proposal.state === "completed") {
-      setDraftDefinition(proposal.candidate);
+interface ProposalWait {
+  stopped: boolean;
+  wake: () => void;
+}
+let proposalWait: ProposalWait | null = null;
+let readyProposal: { current: () => boolean; candidate: WorkflowDefinition } | null = null;
+
+const PROPOSAL_FAST_POLLS = 20;
+
+function loadProposal(candidate: WorkflowDefinition): void {
+  setDraftDefinition(candidate);
+  elements["workflow-propose-load"].hidden = true;
+  elements["workflow-status"].textContent =
+    "Proposal loaded into the unsaved editor. Save and activate remain separate decisions.";
+}
+
+function offerProposal(candidate: WorkflowDefinition, current: () => boolean): void {
+  if (!state.workflowDirty) {
+    loadProposal(candidate);
+    return;
+  }
+  readyProposal = { current, candidate };
+  elements["workflow-propose-load"].hidden = false;
+  elements["workflow-status"].textContent =
+    "Proposal ready. Loading it replaces your unsaved edits.";
+}
+
+/**
+ * Waits for the server's verdict however long the engine takes. The job belongs to the project and
+ * workflow it was started for, so switching away ends the wait.
+ */
+async function pollProposal(jobUrl: string, wait: ProposalWait, current: () => boolean) {
+  const started = Date.now();
+  let failures = 0;
+  for (let attempt = 0; !wait.stopped; attempt += 1) {
+    if (!current()) {
       elements["workflow-status"].textContent =
-        "Proposal loaded into the unsaved editor. Save and activate remain separate decisions.";
+        "Stopped waiting for the proposal: another workflow is open.";
       return;
     }
-    if (proposal.state === "failed") throw new Error(proposal.error ?? "workflow proposal failed");
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    try {
+      const { proposal } = await api<{
+        proposal: { state: string; candidate: WorkflowDefinition; error?: string };
+      }>(jobUrl);
+      failures = 0;
+      if (wait.stopped || !current()) continue;
+      if (proposal.state === "completed") return offerProposal(proposal.candidate, current);
+      if (proposal.state === "failed")
+        throw Object.assign(new Error(proposal.error ?? "workflow proposal failed"), {
+          final: true,
+        });
+    } catch (error) {
+      failures += 1;
+      if ((error as { final?: boolean }).final || failures >= 5) throw error;
+    }
+    elements["workflow-propose-elapsed"].textContent =
+      `Waiting for ${Math.round((Date.now() - started) / 1000)} s`;
+    await new Promise<void>((done) => {
+      wait.wake = done;
+      setTimeout(done, attempt < PROPOSAL_FAST_POLLS ? 500 : 3_000);
+    });
   }
-  throw new Error("workflow proposal timed out in the local console");
+  elements["workflow-status"].textContent =
+    "Stopped waiting. The server may still finish the proposal.";
 }
 
 async function proposeDraft(): Promise<void> {
+  if (proposalWait) return;
   const task = elements["workflow-proposal-task"].value.trim();
   const profileId = elements["workflow-proposal-profile"].value;
-  const result = await api<{ id: string }>(
-    `${base()}/${encodeURIComponent(state.workflowId ?? "")}/proposals`,
-    {
+  const jobs = `${base()}/${encodeURIComponent(state.workflowId ?? "")}/proposals`;
+  const current = proposalGuard();
+  const wait: ProposalWait = { stopped: false, wake: () => {} };
+  proposalWait = wait;
+  elements["workflow-propose"].disabled = true;
+  elements["workflow-propose-load"].hidden = true;
+  try {
+    const result = await api<{ id: string }>(jobs, {
       method: "POST",
       body: JSON.stringify({
         task,
         base_revision: selectedRevision(),
         ...(profileId ? { execution_profile_id: profileId } : {}),
       }),
-    },
-  );
-  elements["workflow-status"].textContent = "Generating an unsaved workflow proposal…";
-  await pollProposal(result.id);
+    });
+    elements["workflow-status"].textContent = "Generating an unsaved workflow proposal…";
+    elements["workflow-propose-stop"].hidden = false;
+    await pollProposal(`${jobs}/${encodeURIComponent(result.id)}`, wait, current);
+  } finally {
+    proposalWait = null;
+    elements["workflow-propose-stop"].hidden = true;
+    elements["workflow-propose-elapsed"].textContent = "";
+    updateMutationControls();
+  }
 }
 
-/** Delete edits text in fields; it removes a node only from non-text controls. */
-function isTextEntry(target: EventTarget | null): boolean {
-  if (!(target instanceof Element)) return false;
-  if (target.closest("input, textarea, select")) return true;
-  return target instanceof HTMLElement && target.isContentEditable;
+/** Saving and activating act on the selection they started with and leave a newer one alone. */
+async function saveDraft(): Promise<void> {
+  const current = selectionGuard();
+  const sent = elements["workflow-definition"].value;
+  const result = await api<{
+    revision: { revision: number; workflow: WorkflowDefinition; digest: string };
+  }>(`${base()}/${encodeURIComponent(state.workflowId ?? "")}/drafts`, {
+    method: "POST",
+    body: JSON.stringify({
+      workflow: JSON.parse(sent) as WorkflowDefinition,
+      expected_revision: selectedRevision(),
+      actor: elements["workflow-actor"].value,
+      rationale: elements["workflow-rationale"].value,
+    }),
+  });
+  showToast("Draft revision saved.", "notice");
+  if (!current()) return;
+  if (!state.workflow) throw new Error("no workflow is selected");
+  state.workflow.revisions ??= [];
+  state.workflow.revisions.push(result.revision);
+  state.workflow.digest = result.revision.digest;
+  // Edits made while saving stay in the editor and stay unsaved.
+  if (elements["workflow-definition"].value !== sent) return;
+  state.workflow.workflow = result.revision.workflow;
+  state.workflowDirty = false;
+  renderWorkflow();
+}
+
+async function activateRevision(): Promise<void> {
+  const current = selectionGuard();
+  const id = state.workflowId;
+  const revision = selectedRevision();
+  const result = await api<{ activation?: { revision?: number } }>(
+    `${base()}/${encodeURIComponent(id ?? "")}/revisions/${encodeURIComponent(revision ?? "")}/activate`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        digest: elements["workflow-digest-confirmation"].value,
+        actor: elements["workflow-actor"].value,
+        rationale: elements["workflow-rationale"].value,
+      }),
+    },
+  );
+  if (!current()) return;
+  elements["workflow-status"].textContent = `Activated ${result.activation?.revision ?? revision}.`;
+  if (id && !state.workflowDirty) await selectWorkflow(id);
+}
+
+/** An async wrapper turns a synchronous throw into a rejection that can be shown. */
+function run(action: () => unknown): void {
+  (async () => action())().catch(showError);
 }
 
 export function bindWorkflowEditor(): void {
-  elements["workflow-refresh"].addEventListener("click", () => loadWorkflows().catch(showError));
+  elements["workflow-refresh"].addEventListener("click", () => {
+    if (discardWorkflowEdits()) loadWorkflows().catch(showError);
+  });
+  elements["workflow-definition"].addEventListener("input", () => {
+    state.workflowDirty = true;
+  });
+  window.addEventListener("beforeunload", (event) => {
+    if (state.workflowDirty) event.preventDefault();
+  });
+  elements["workflow-propose-stop"].addEventListener("click", () => {
+    if (!proposalWait) return;
+    proposalWait.stopped = true;
+    proposalWait.wake();
+  });
+  elements["workflow-propose-load"].addEventListener("click", () => {
+    if (readyProposal?.current()) loadProposal(readyProposal.candidate);
+    elements["workflow-propose-load"].hidden = true;
+  });
   for (const view of ["loop", "graph", "analyze", "json"]) {
     elements[`workflow-view-${view}`].addEventListener("click", () => {
       if (view === "analyze") analyzeDraft().catch(showError);
@@ -965,6 +1161,7 @@ export function bindWorkflowEditor(): void {
   });
   elements["workflow-edge-select"].addEventListener("change", () => {
     state.workflowEdgeKey = elements["workflow-edge-select"].value;
+    if (state.workflow) renderGraph(state.workflow.workflow);
   });
   const structuredActions = {
     "workflow-add-node": addNode,
@@ -974,7 +1171,7 @@ export function bindWorkflowEditor(): void {
     "workflow-propose": proposeDraft,
   };
   for (const [id, action] of Object.entries(structuredActions)) {
-    elements[id].addEventListener("click", () => Promise.resolve(action()).catch(showError));
+    elements[id].addEventListener("click", () => run(action));
   }
   for (const id of [
     "workflow-node-guidance",
@@ -994,42 +1191,24 @@ export function bindWorkflowEditor(): void {
     "workflow-node-loop-bound",
     "workflow-node-loop-members",
   ]) {
-    elements[id].addEventListener("change", () => applyInspector());
+    elements[id].addEventListener("change", () => run(applyInspector));
   }
   elements["workflow-draft-form"].addEventListener("keydown", (event) => {
-    if (event.key !== "Delete" || isTextEntry(event.target)) return;
+    if (event.key !== "Delete") return;
+    // Only the two structure lists delete; on any other control the key keeps its own meaning.
+    const action =
+      event.target === elements["workflow-node-select"]
+        ? deleteNode
+        : event.target === elements["workflow-edge-select"]
+          ? deleteEdge
+          : null;
+    if (!action) return;
     event.preventDefault();
-    try {
-      deleteNode();
-    } catch (error) {
-      showError(error);
-    }
+    run(action);
   });
-  elements["workflow-draft-form"].addEventListener("submit", async (event) => {
+  elements["workflow-draft-form"].addEventListener("submit", (event) => {
     event.preventDefault();
-    try {
-      const workflow = JSON.parse(elements["workflow-definition"].value) as WorkflowDefinition;
-      const result = await api<{
-        revision: { revision: number; workflow: WorkflowDefinition; digest: string };
-      }>(`${base()}/${encodeURIComponent(state.workflowId ?? "")}/drafts`, {
-        method: "POST",
-        body: JSON.stringify({
-          workflow,
-          expected_revision: selectedRevision(),
-          actor: elements["workflow-actor"].value,
-          rationale: elements["workflow-rationale"].value,
-        }),
-      });
-      if (!state.workflow) throw new Error("no workflow is selected");
-      state.workflow.revisions ??= [];
-      state.workflow.revisions.push(result.revision);
-      state.workflow.workflow = result.revision.workflow;
-      state.workflow.digest = result.revision.digest;
-      showToast("Draft revision saved.", "notice");
-      renderWorkflow();
-    } catch (error) {
-      showError(error);
-    }
+    run(saveDraft);
   });
   elements["workflow-validate"].addEventListener("click", async () => {
     try {
@@ -1058,25 +1237,5 @@ export function bindWorkflowEditor(): void {
       showError(error);
     }
   });
-  elements["workflow-activate"].addEventListener("click", async () => {
-    try {
-      const revision = selectedRevision();
-      const result = await api<{ activation?: { revision?: number } }>(
-        `${base()}/${encodeURIComponent(state.workflowId ?? "")}/revisions/${encodeURIComponent(revision ?? "")}/activate`,
-        {
-          method: "POST",
-          body: JSON.stringify({
-            digest: elements["workflow-digest-confirmation"].value,
-            actor: elements["workflow-actor"].value,
-            rationale: elements["workflow-rationale"].value,
-          }),
-        },
-      );
-      elements["workflow-status"].textContent =
-        `Activated ${result.activation?.revision ?? revision}.`;
-      if (state.workflowId) await selectWorkflow(state.workflowId);
-    } catch (error) {
-      showError(error);
-    }
-  });
+  elements["workflow-activate"].addEventListener("click", () => run(activateRevision));
 }

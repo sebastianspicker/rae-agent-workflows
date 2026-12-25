@@ -106,13 +106,20 @@ function checkedManifest(root: number): Map<string, Entry> | null {
   const entries = parseManifest(manifest.data);
   for (const [path, entry] of entries) {
     const installed = fileState(root, path);
-    if (!installed.exists || digest(installed.data) !== entry.sha256)
-      throw new Error(`Installed profile target missing or modified: ${path}`);
-    if (entry.backup_path) {
-      const backup = fileState(root, entry.backup_path);
-      if (!backup.exists || digest(backup.data) !== entry.backup_sha256)
-        throw new Error(`Original profile backup hash mismatch: ${entry.backup_path}`);
+    const backup = entry.backup_path ? fileState(root, entry.backup_path) : null;
+    const backupIntact = !!backup?.exists && digest(backup.data) === entry.backup_sha256;
+    if (!installed.exists || digest(installed.data) !== entry.sha256) {
+      const original = !entry.backup_path
+        ? "No file existed there before the install"
+        : backupIntact
+          ? `The file from before the install is at ${entry.backup_path}`
+          : `Its backup ${entry.backup_path} is missing or changed too`;
+      throw new Error(
+        `Installed profile target missing or modified: ${path}. ${original}. Next: save your version of ${path}, then either put the installed content back and run this again, or restore the files by hand and delete ${manifestPath} and .rae-profile-backups/`,
+      );
     }
+    if (entry.backup_path && !backupIntact)
+      throw new Error(`Original profile backup hash mismatch: ${entry.backup_path}`);
   }
   return entries;
 }

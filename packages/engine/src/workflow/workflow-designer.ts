@@ -262,7 +262,11 @@ function makerCheckerRepair(
         kind: "loop",
         access: "control",
         guidance: "Bound maker-checker repair iterations.",
-        loop: { mode: "bounded", max_iterations: iterations, members: ["make", "check"] },
+        loop: {
+          mode: "bounded",
+          max_iterations: iterations,
+          members: ["make", "check", "verify"],
+        },
       },
       {
         id: "make",
@@ -297,8 +301,8 @@ function makerCheckerRepair(
       { from: "mutation-checkpoint", to: "repair-loop", type: "sequence" },
       { from: "repair-loop", to: "make", type: "sequence" },
       { from: "make", to: "check", type: "artifact", artifact: "repair-result" },
-      { from: "check", to: "make", type: "loop-back" },
       { from: "check", to: "verify", type: "artifact", artifact: "checker-findings" },
+      { from: "verify", to: "make", type: "loop-back", condition: "failure" },
       { from: "verify", to: "complete", type: "condition", condition: "success" },
     ],
   };
@@ -752,13 +756,14 @@ function workflowBudgetEstimate(value: AnalyzerWorkflow): {
   concurrencyBound: number;
 } {
   const budgets = isRecord(value.budgets) ? value.budgets : {};
-  const budgetInteger = (key: string): number =>
-    Number.isInteger(budgets[key]) ? (budgets[key] as number) : 1;
+  // The fallbacks are what the schedulers use when a workflow leaves a budget out.
+  const budgetInteger = (key: string, fallback: number): number =>
+    Number.isInteger(budgets[key]) ? (budgets[key] as number) : fallback;
   return {
-    attemptsPerNode: budgetInteger("max_attempts_per_node"),
-    dynamicLimit: budgetInteger("max_dynamic_instances"),
-    mapDefault: budgetInteger("max_map_items"),
-    concurrencyBound: budgetInteger("max_concurrency"),
+    attemptsPerNode: budgetInteger("max_attempts_per_node", 3),
+    dynamicLimit: budgetInteger("max_dynamic_instances", 128),
+    mapDefault: budgetInteger("max_map_items", 32),
+    concurrencyBound: budgetInteger("max_concurrency", 4),
   };
 }
 

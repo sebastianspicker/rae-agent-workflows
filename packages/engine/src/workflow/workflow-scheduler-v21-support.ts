@@ -2,6 +2,7 @@
 import {
   conditionMatches as edgeConditionMatches,
   digest,
+  findingBlocks,
   isContextEdge,
 } from "./workflow-scheduler-common.js";
 import type {
@@ -20,6 +21,22 @@ export function conditionMatches(
   envelope: WorkflowsNodeEnvelopeV21,
 ): boolean {
   return edgeConditionMatches("2.1.0", edge, envelope);
+}
+
+/**
+ * A finished node that reports failure together with blocking findings. Unlike a thrown attempt,
+ * which produced no verdict and may be tolerated, its findings must still reach the gate.
+ */
+export function dissents(
+  edge: WorkflowsWorkflowV21DefsEdge,
+  envelope: WorkflowsNodeEnvelopeV21,
+): boolean {
+  return (
+    !conditionMatches(edge, envelope) &&
+    (edge.condition === undefined || edge.condition === "success") &&
+    !envelope.failure &&
+    (envelope.findings ?? []).some(findingBlocks)
+  );
 }
 
 /** Edges that enable the node; loop-back and `context` edges never do. */
@@ -43,9 +60,7 @@ export function pendingInstanceId(
   loopIteration: number,
 ): string {
   const stableId = instanceId(nodeId, itemKey);
-  return loop && loopIteration > 1 && itemKey === null
-    ? `${stableId}:loop-${loopIteration}`
-    : stableId;
+  return loop && loopIteration > 1 ? `${stableId}:loop-${loopIteration}` : stableId;
 }
 
 export function freezeEnvelope(
@@ -71,16 +86,25 @@ export function freezeEnvelope(
   } as WorkflowsNodeEnvelopeV21);
 }
 
-/** `terminal` records a final human decision so resume never re-evaluates that node. */
+/**
+ * `terminal` records a final human decision, and `guard` a broken workspace guard, so resume never
+ * re-evaluates that node.
+ */
 export function failureEnvelope(
   base: Partial<WorkflowsNodeEnvelopeV21>,
   error: unknown,
-  terminal = false,
+  {
+    terminal = false,
+    guard = null,
+    noRetry = false,
+  }: { terminal?: boolean; guard?: string | null; noRetry?: boolean } = {},
 ): Readonly<WorkflowsNodeEnvelopeV21> {
   const failure = {
     type: error instanceof Error ? error.name : "Error",
     message: error instanceof Error ? error.message : String(error),
     ...(terminal ? { terminal: true } : {}),
+    ...(guard ? { guard } : {}),
+    ...(noRetry ? { containment_uncertain: true } : {}),
   };
   const payload = { status: "failed", failure };
   return freezeEnvelope({

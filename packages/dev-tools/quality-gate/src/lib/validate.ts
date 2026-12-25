@@ -2,7 +2,7 @@
  * Validates gate artifacts against workspace-contained schemas using shared AJV loading.
  */
 import { readFileSync } from "node:fs";
-import { createAjvInstance } from "@rae/dev-tools-shared";
+import { getAddFormats, getAjv } from "@rae/dev-tools-shared";
 import type { SchemaValidationResult } from "../types.js";
 
 /**
@@ -16,10 +16,27 @@ export async function validateArtifact(
   if (schemaText instanceof Error) return { valid: false, errors: [schemaText.message] };
   const schema = parseSchema(schemaText);
   if (schema instanceof Error) return { valid: false, errors: [schema.message] };
-  const ajv = await createAjvInstance();
+  // Without this, any JSON object compiles as a schema that accepts every artifact.
+  if (!("$schema" in Object(schema)) && !("$id" in Object(schema)))
+    return { valid: false, errors: ["Schema file declares neither $schema nor $id"] };
+  const ajv = await createGateAjv();
   const validateFn = compileSchema(ajv, schema);
   if (validateFn instanceof Error) return { valid: false, errors: [validateFn.message] };
   return formatValidationResult(validateFn, artifact);
+}
+
+/** Unknown keywords are errors here, so a misspelt constraint cannot be ignored. */
+export async function createGateAjv() {
+  const AjvClass = await getAjv();
+  const addFormats = await getAddFormats();
+  const ajv = new AjvClass({
+    allErrors: true,
+    strict: false,
+    strictSchema: true,
+    validateSchema: false,
+  });
+  addFormats(ajv, ["date-time", "uri"]);
+  return ajv;
 }
 
 export function readSchemaText(schemaPath: string): string | Error {
@@ -40,7 +57,7 @@ export function parseSchema(schemaText: string): Record<string, unknown> | Error
 }
 
 export function compileSchema(
-  ajv: Awaited<ReturnType<typeof createAjvInstance>>,
+  ajv: Awaited<ReturnType<typeof createGateAjv>>,
   schema: Record<string, unknown>,
 ): ReturnType<typeof ajv.compile> | Error {
   try {

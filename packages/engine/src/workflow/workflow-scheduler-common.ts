@@ -1,6 +1,6 @@
 /** Shares envelope persistence, draining, stop-driven abort, edge conditions, loop restarts and run budgets across schedulers. */
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { writeExclusiveFileAtomic } from "../primitives/atomic-file.js";
 import { canonicalJson } from "./workflow-contract.js";
@@ -39,6 +39,10 @@ function envelopeFileName(envelope: WorkflowNodeEnvelope): string {
   return `${instance}.${envelope.attempt}.json`;
 }
 
+function envelopePath(runDir: string, envelope: WorkflowNodeEnvelope): string {
+  return resolve(runDir, "workflow", "attempts", envelope.node_id, envelopeFileName(envelope));
+}
+
 /** Validates and durably records one attempt envelope; an existing attempt is never replaced. */
 export function persistEnvelope(runDir: string | null, envelope: WorkflowNodeEnvelope): void {
   validateNodeEnvelope(envelope);
@@ -63,6 +67,25 @@ export function persistFailedAttempt(runDir: string | null, envelope: WorkflowNo
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const name = envelopeFileName(envelope).replace(/\.json$/, `.${randomUUID()}.json`);
   writeExclusiveFileAtomic(resolve(directory, name), `${JSON.stringify(envelope, null, 2)}\n`);
+}
+
+/**
+ * Counts the attempts a v2.0 run has on disk for the selected nodes, thrown ones included. Attempt
+ * numbers restart on resume, so the numbers inside the envelopes undercount.
+ */
+export function persistedAttemptCount(
+  runDir: string | null,
+  selected: (nodeId: string) => boolean,
+): number {
+  if (!runDir) return 0;
+  let count = 0;
+  for (const kind of ["attempts", "failed-attempts"]) {
+    const root = resolve(runDir, "workflow", kind);
+    if (!existsSync(root)) continue;
+    for (const nodeId of readdirSync(root).filter(selected))
+      count += readdirSync(resolve(root, nodeId)).filter((name) => name.endsWith(".json")).length;
+  }
+  return count;
 }
 
 /** Parses a persisted envelope and names the file when it is truncated or not JSON. */
@@ -95,8 +118,86 @@ export function latestPersistedEnvelope(
   return best ? validateNodeEnvelope(readEnvelopeFile(resolve(directory, best.name))) : null;
 }
 
-function findingBlocks(finding: Record<string, unknown>): boolean {
+export function findingBlocks(finding: Record<string, unknown>): boolean {
   return finding.blocking === true || finding.severity === "blocking";
+}
+
+/** How a scheduler must treat a thrown attempt; the runtime sets the matching error properties. */
+export interface AttemptFailure {
+  /** A human checkpoint is open: the run pauses, the attempt is not recorded. */
+  waiting: boolean;
+  /** Never evaluated again, in this pass or on resume. */
+  terminal: boolean;
+  /**
+   * Set when a guard caught a change the node was not allowed to make: the fingerprint of the
+   * worktree before the attempt. The change is still there, so another attempt would take it as
+   * its baseline. The run ends, whatever failures the workflow tolerates, and resumes only once
+   * the worktree matches this fingerprint again.
+   */
+  guard: string | null;
+  /** The first attempt may still be running, so only a later resume may start another. */
+  noRetry: boolean;
+}
+
+export function attemptFailure(error: unknown): AttemptFailure {
+  const flags = (error ?? {}) as Record<string, unknown>;
+  const guard = typeof flags.workflowGuard === "string" ? flags.workflowGuard : null;
+  return {
+    waiting: flags.workflowWaiting === true,
+    terminal: guard !== null || flags.workflowTerminal === true,
+    guard,
+    noRetry: flags.workflowNoRetry === true,
+  };
+}
+
+export function guardMessage(nodeId: string, message: unknown): string {
+  return `node ${nodeId} broke a workspace guard: ${String(message)}; undo that change in the worktree and resume, or start a new run`;
+}
+
+/** Tells whether the worktree again matches the fingerprint recorded with a guard breach. */
+export type GuardResolved = (baseline: string) => boolean;
+
+/** Moves the record of an undone breach out of the attempts, where it stays as evidence. */
+function setAside(runDir: string, file: string, nodeId: string): void {
+  const directory = resolve(runDir, "workflow", "resolved-guards", nodeId);
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const id = randomUUID();
+  renameSync(file, resolve(directory, `${id}.json`));
+  // The next attempt reuses the number, and with it the name of the event log.
+  const events = `${basename(file, ".json")}.events.jsonl`;
+  const log = resolve(runDir, "workflow", "agent-outputs", events);
+  if (existsSync(log)) renameSync(log, resolve(directory, `${id}.events.jsonl`));
+}
+
+export function archiveResolvedGuard(runDir: string | null, envelope: WorkflowNodeEnvelope): void {
+  if (!runDir) return;
+  const file = envelopePath(runDir, envelope);
+  if (existsSync(file)) setAside(runDir, file, envelope.node_id);
+}
+
+/** The unresolved guard breach among a v2.0 run's failed attempts, if any. */
+export function recordedGuardBreach(
+  runDir: string | null,
+  guardResolved: GuardResolved,
+): string | null {
+  const root = runDir ? resolve(runDir, "workflow", "failed-attempts") : null;
+  if (!runDir || !root || !existsSync(root)) return null;
+  for (const nodeId of readdirSync(root).sort()) {
+    for (const name of readdirSync(resolve(root, nodeId)).filter((file) =>
+      file.endsWith(".json"),
+    )) {
+      const envelope = validateNodeEnvelope(readEnvelopeFile(resolve(root, nodeId, name)));
+      const baseline = payloadField(envelope.payload, "guard");
+      if (typeof baseline !== "string") continue;
+      const iteration = "loop_iteration" in envelope ? (envelope.loop_iteration ?? 1) : 1;
+      // A result recorded for the same round can only come from a resume that found it resolved.
+      if (latestPersistedEnvelope(runDir, nodeId, iteration)) continue;
+      if (!guardResolved(baseline))
+        return guardMessage(nodeId, payloadField(envelope.payload, "message"));
+      setAside(runDir, resolve(root, nodeId, name), nodeId);
+    }
+  }
+  return null;
 }
 
 /** Reads one top-level field of an object payload. */

@@ -64,10 +64,10 @@ files that child writes under `.pipeline/runs/`.
 
 Where in the code:
 
-- [scripts/src/rae.ts](../scripts/src/rae.ts): command routing (`main`, `engineEntry`, `execute`)
-- [packages/engine/src/public/index.ts](../packages/engine/src/public/index.ts): the only importable engine surface, including the compiled entry-point paths
-- [apps/operator/server.ts](../apps/operator/server.ts) and [apps/operator/lib/control.ts](../apps/operator/lib/control.ts): HTTP server and run process control
-- [workflows/graph-native-default.workflow.json](../workflows/graph-native-default.workflow.json): the default workflow
+- [scripts/src/rae.ts](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/scripts/src/rae.ts): command routing (`main`, `engineEntry`, `execute`)
+- [packages/engine/src/public/index.ts](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/packages/engine/src/public/index.ts): the only importable engine surface, including the compiled entry-point paths
+- [apps/operator/server.ts](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/apps/operator/server.ts) and [apps/operator/lib/control.ts](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/apps/operator/lib/control.ts): HTTP server and run process control
+- [workflows/graph-native-default.workflow.json](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/workflows/graph-native-default.workflow.json): the default workflow
 
 | Component | Responsibility | Build or operation boundary |
 | --- | --- | --- |
@@ -206,13 +206,13 @@ envelopes.
 
 Where in the code:
 
-- [packages/engine/src/cli/autonomous.ts](../packages/engine/src/cli/autonomous.ts): `main` dispatches `run`, `resume`, `status`, `stop` and checkpoint commands
-- [packages/engine/src/run/autonomous-actions.ts](../packages/engine/src/run/autonomous-actions.ts): `runWorkflow`, checkpoint handling and `completeGraphRun`
-- [packages/engine/src/run/autonomous-lifecycle.ts](../packages/engine/src/run/autonomous-lifecycle.ts): `initializeOrResume`, worktree creation and run lock
-- [packages/engine/src/workflow/workflow-runtime.ts](../packages/engine/src/workflow/workflow-runtime.ts): `runGraphWorkflow`, `runWorker`, payload validation and gates
-- [packages/engine/src/workflow/workflow-scheduler.ts](../packages/engine/src/workflow/workflow-scheduler.ts): `scheduleWorkflow`, concurrency and repair rounds
-- [packages/engine/src/cli/workflow-agent-worker.ts](../packages/engine/src/cli/workflow-agent-worker.ts) → [agents/agent-executor.ts](../packages/engine/src/agents/agent-executor.ts) → [agents/codex-adapter.ts](../packages/engine/src/agents/codex-adapter.ts): one provider attempt
-- [packages/engine/src/run/operator-control.ts](../packages/engine/src/run/operator-control.ts): run status and stop requests
+- [packages/engine/src/cli/autonomous.ts](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/packages/engine/src/cli/autonomous.ts): `main` dispatches `run`, `resume`, `status`, `stop` and checkpoint commands
+- [packages/engine/src/run/autonomous-actions.ts](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/packages/engine/src/run/autonomous-actions.ts): `runWorkflow`, checkpoint handling and `completeGraphRun`
+- [packages/engine/src/run/autonomous-lifecycle.ts](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/packages/engine/src/run/autonomous-lifecycle.ts): `initializeOrResume`, worktree creation and run lock
+- [packages/engine/src/workflow/workflow-runtime.ts](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/packages/engine/src/workflow/workflow-runtime.ts): `runGraphWorkflow`, `runWorker`, payload validation and gates
+- [packages/engine/src/workflow/workflow-scheduler.ts](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/packages/engine/src/workflow/workflow-scheduler.ts): `scheduleWorkflow`, concurrency and repair rounds
+- [packages/engine/src/cli/workflow-agent-worker.ts](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/packages/engine/src/cli/workflow-agent-worker.ts) → [agents/agent-executor.ts](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/packages/engine/src/agents/agent-executor.ts) → [agents/codex-adapter.ts](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/packages/engine/src/agents/codex-adapter.ts): one provider attempt
+- [packages/engine/src/run/operator-control.ts](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/packages/engine/src/run/operator-control.ts): run status and stop requests
 
 ### What happens on "Start run" in the operator console
 
@@ -249,16 +249,16 @@ owns at most one child run at a time and starts it with the stricter
 `before-mutation-and-ship` policy, so console runs pause before the first
 writer and again before completion. Recording a decision (step 12) only writes
 the checkpoint; the run continues when the user resumes it (steps 13–14). If
-the owned child exits while the run is still `running` or `waiting`, the
-controller marks it `interrupted`.
+the owned child exits while the run is still `running`, the controller marks it
+`interrupted`; a `waiting` run stays waiting.
 
 Where in the code:
 
-- [apps/operator/static/js/start-actions.ts](../apps/operator/static/js/start-actions.ts): start form submission
-- [apps/operator/server.ts](../apps/operator/server.ts): `handleOperatorRequest`, `routeApi`, event streaming
-- [apps/operator/lib/security.ts](../apps/operator/lib/security.ts): loopback and bearer checks
-- [apps/operator/lib/control.ts](../apps/operator/lib/control.ts): `RunController.start`, `resume`, `stop`, `decideCheckpoint`
-- [apps/operator/lib/runs.ts](../apps/operator/lib/runs.ts) and [apps/operator/lib/tail.ts](../apps/operator/lib/tail.ts): reading runs and tailing events
+- [apps/operator/static/js/start-actions.ts](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/apps/operator/static/js/start-actions.ts): start form submission
+- [apps/operator/server.ts](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/apps/operator/server.ts): `handleOperatorRequest`, `routeApi`, event streaming
+- [apps/operator/lib/security.ts](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/apps/operator/lib/security.ts): loopback and bearer checks
+- [apps/operator/lib/control.ts](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/apps/operator/lib/control.ts): `RunController.start`, `resume`, `stop`, `decideCheckpoint`
+- [apps/operator/lib/runs.ts](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/apps/operator/lib/runs.ts) and [apps/operator/lib/tail.ts](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/apps/operator/lib/tail.ts): reading runs and tailing events
 
 ### Run lifecycle
 
@@ -285,9 +285,11 @@ stateDiagram-v2
 
 A `--through <node>` run that stops early also ends in `stopped`. `completed`, `blocked` and
 `interrupted` are terminal: a stop request on them is rejected, and the
-operator offers Cleanup only for those states and `stopped`. The allowed values
+operator offers Cleanup only for those states and `stopped`, and only for a
+worktree run with no live process. A console Stop on a run with no live process
+records `stopped` at once. The allowed values
 are fixed by the
-[operator-control schema](../packages/contracts/v1/schemas/artifacts/operator-control.schema.json).
+[operator-control schema](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/packages/contracts/v1/schemas/artifacts/operator-control.schema.json).
 
 ## Experiment flow
 
@@ -381,9 +383,9 @@ CodeQL and OpenSSF Scorecard run as separate workflows.
 
 Where in the code:
 
-- [.github/workflows/ci.yml](../.github/workflows/ci.yml) and [.github/workflows/operator-demo-pages.yml](../.github/workflows/operator-demo-pages.yml)
-- [scripts/src/verify.ts](../scripts/src/verify.ts): the repository gate behind `npm run verify`
-- [scripts/src/build.ts](../scripts/src/build.ts): the root build
+- [.github/workflows/ci.yml](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/.github/workflows/ci.yml) and [.github/workflows/operator-demo-pages.yml](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/.github/workflows/operator-demo-pages.yml)
+- [scripts/src/verify.ts](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/scripts/src/verify.ts): the repository gate behind `npm run verify`
+- [scripts/src/build.ts](https://github.com/sebastianspicker/rae-agent-workflows/blob/main/scripts/src/build.ts): the root build
 
 The supported release artifact is a reviewed source tag or source archive.
 There is no production deployment procedure in this repository. The platform

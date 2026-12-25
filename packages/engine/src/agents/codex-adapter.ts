@@ -377,22 +377,28 @@ export function providerRuntimeIdentity(
 
 interface McpServerSurface {
   name: string;
-  url: string;
-  enabled_tools?: string[];
+  url?: string;
+  /** Codex reports the address here; its input format and older versions use `url`. */
+  transport?: { url?: string };
+  enabled_tools?: string[] | null;
 }
 
-function normalizeMcpServers(servers: Iterable<McpServerSurface>): Array<{
-  name: string;
-  url: string;
-  enabled_tools: string[];
-}> {
-  return [...servers]
-    .map((server) => ({
-      name: server.name,
-      url: server.url,
-      enabled_tools: [...(server.enabled_tools ?? [])].sort(),
-    }))
-    .sort((left, right) => left.name.localeCompare(right.name));
+/** A server without a reported tool list does not match: its tools cannot be confirmed. */
+function mcpSurfaceMatches(
+  reported: readonly McpServerSurface[],
+  expected: readonly McpServerSurface[],
+): boolean {
+  if (reported.length !== expected.length) return false;
+  return expected.every((wanted) => {
+    const found = reported.filter(({ name }) => name === wanted.name);
+    const [server] = found;
+    if (found.length !== 1 || !server) return false;
+    if ((server.transport?.url ?? server.url) !== wanted.url) return false;
+    return (
+      JSON.stringify([...(server.enabled_tools ?? [])].sort()) ===
+      JSON.stringify([...(wanted.enabled_tools ?? [])].sort())
+    );
+  });
 }
 
 function probeCodexProfileSurface({
@@ -431,9 +437,10 @@ function probeCodexProfileSurface({
       [key: string]: unknown;
     };
     if (
-      JSON.stringify(
-        normalizeMcpServers(JSON.parse(probe.stdout || "[]") as McpServerSurface[]),
-      ) !== JSON.stringify(normalizeMcpServers(expected.mcp_servers as McpServerSurface[]))
+      !mcpSurfaceMatches(
+        JSON.parse(probe.stdout || "[]") as McpServerSurface[],
+        expected.mcp_servers,
+      )
     )
       throw new Error("effective Codex MCP surface contains missing or extra servers/tools");
     return { effectiveSurface: expected, error: null };
@@ -464,7 +471,13 @@ export function codexDoctorResult({
   sourceEnv: NodeJS.ProcessEnv;
   provider?: string;
 }): Record<string, unknown> {
-  const childEnv = minimalChildEnvironment(sourceEnv, process.cwd());
+  // The same environment as a run: with a capability set, credentials the profile does not name are
+  // withheld there too, so the login check must not see them either.
+  const childEnv = minimalChildEnvironment(
+    sourceEnv,
+    process.cwd(),
+    options.capabilities?.credential_env_vars,
+  );
   const probe = spawnSync(executable, ["exec", "--help"], {
     encoding: "utf8",
     timeout: 10_000,

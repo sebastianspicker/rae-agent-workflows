@@ -10,6 +10,25 @@ function escapePattern(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+/** A folded Latin-1 pattern for one target's trailer, up to the end of its last visible character. */
+function trailerPattern(target: Target): string {
+  const name = escapePattern(asciiFold(Buffer.from(target.name).toString("latin1")));
+  const email = escapePattern(asciiFold(Buffer.from(target.email).toString("latin1")));
+  const whitespace = "[ \\t]*"; // a trailer is one line
+  return `co-authored-by:${whitespace}${name}${whitespace}<${email}>${whitespace}`;
+}
+
+/** A line that starts like a targeted trailer but goes on is kept; callers report it. */
+export function hasExtendedTrailer(message: Buffer, targets: readonly Target[]): boolean {
+  const folded = asciiFold(message.toString("latin1"));
+  return targets.some((target) =>
+    // A bare CR does not end the line: the trailer is neither removed nor alone on it.
+    new RegExp(`^${trailerPattern(target)}(?=[^ \\t\\r\\n]|\\r(?!\\n|(?![\\s\\S])))`, "m").test(
+      folded,
+    ),
+  );
+}
+
 // Latin-1 text never contains this code point, so it safely marks removal points.
 const REMOVED = "\u0100";
 
@@ -17,11 +36,9 @@ export function cleanMessage(message: Buffer, targets: readonly Target[]): Buffe
   let text = message.toString("latin1");
   let removed = false;
   for (const target of targets) {
-    const name = escapePattern(asciiFold(Buffer.from(target.name).toString("latin1")));
-    const email = escapePattern(asciiFold(Buffer.from(target.email).toString("latin1")));
-    const whitespace = "[ \\t]*"; // a trailer is one line
+    // The trailer must end its line, or text after it would be left behind.
     const pattern = new RegExp(
-      `^${REMOVED}*co-authored-by:${whitespace}${name}${whitespace}<${email}>${whitespace}(?:\\r?\\n)?`,
+      `^${REMOVED}*${trailerPattern(target)}(?:\\r?\\n|\\r?(?![\\s\\S]))`,
       "gm",
     );
     const folded = asciiFold(text);
@@ -42,7 +59,11 @@ export function cleanMessage(message: Buffer, targets: readonly Target[]): Buffe
   text = text.replace(junction, (match, before: string, after: string, offset: number) => {
     // Trailers that ended the message leave at most one line break behind.
     if (offset + match.length === text.length) return before.match(/\r?\n/)?.[0] ?? "";
-    return /^(?:\r?\n){3,}$/.test(before + after) ? "\n\n" : before + after;
+    // A trailer on the first line must not leave an empty first line behind.
+    if (offset === 0 && !before) return "";
+    const around = before + after;
+    if (!/^(?:\r?\n){3,}$/.test(around)) return around;
+    return around.includes("\r\n") ? "\r\n\r\n" : "\n\n";
   });
   return Buffer.from(text, "latin1");
 }
@@ -72,7 +93,10 @@ export function transformCommit(
     return { bytes: raw, invalidatedSignatures: 0 };
   let invalidatedSignatures = 0;
   const unsigned = headers
-    .replace(/^(?:gpgsig(?:-sha256)?|mergetag) [^\n]*(?:\n [^\n]*)*(?:\n|$)/gm, () => {
+    .replace(/^(?:gpgsig(?:-sha256)?|mergetag) [^\n]*(?:\n [^\n]*)*(?:\n|$)/gm, (header) => {
+      // A signed tag of a parent that keeps its id is still valid.
+      const tagged = /^mergetag object ([0-9a-f]+)\n/.exec(header)?.[1];
+      if (tagged && parents.get(tagged) === tagged) return header;
       invalidatedSignatures++;
       return "";
     })

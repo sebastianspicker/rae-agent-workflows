@@ -6,6 +6,7 @@ import { assembleBoundedWorkflowContext } from "./workflow-context-bounded.js";
 import {
   anyJoinDecision,
   conditionMatches,
+  dissents,
   failureEnvelope,
   freezeEnvelope,
   instanceId,
@@ -16,13 +17,17 @@ import {
 } from "./workflow-scheduler-v21-support.js";
 import {
   abortOnStop,
+  archiveResolvedGuard,
+  attemptFailure,
   contextInputs,
   digest,
   payloadField,
   decideBoundedRepeat,
   drainSettled,
   checkpointResumable,
+  findingBlocks,
   gateProgress,
+  guardMessage,
   isContextEdge,
   isProviderKind,
   MAX_LOOP_ITERATION,
@@ -31,7 +36,12 @@ import {
   persistEnvelope,
   runBudgetStop,
 } from "./workflow-scheduler-common.js";
-import type { LoopLedger, LoopState, RunBudgetStop } from "./workflow-scheduler-common.js";
+import type {
+  GuardResolved,
+  LoopLedger,
+  LoopState,
+  RunBudgetStop,
+} from "./workflow-scheduler-common.js";
 import type {
   JsonValue,
   WorkflowsNodeEnvelopeV21,
@@ -97,6 +107,7 @@ interface ScheduleV21Options {
   contextMode?: string;
   /** Wall clock in milliseconds; injectable so tests can exhaust `max_wall_clock_seconds`. */
   now?: () => number;
+  guardResolved?: GuardResolved;
 }
 interface ExhaustedResult {
   status: "repair-exhausted";
@@ -136,6 +147,7 @@ export async function scheduleWorkflowV21({
   task = "",
   contextMode = "legacy",
   now = Date.now,
+  guardResolved = () => false,
 }: ScheduleV21Options): Promise<
   | {
       status: "stopped" | "through" | "completed";
@@ -166,6 +178,7 @@ export async function scheduleWorkflowV21({
   const pending = new Map<string, PendingSpec>();
   const running = new Map<string, RunningSpec>();
   const expanded = new Set<string>();
+  const emptyMaps = new Set<string>();
   const busyResources = new Set<string>();
   const attempts = new Map<string, number>();
   const memberLoop = new Map<string, WorkflowNode>();
@@ -218,6 +231,7 @@ export async function scheduleWorkflowV21({
     completed.set(envelope.instance_id ?? envelope.node_id, Object.freeze(envelope));
     byNode.get(envelope.node_id)?.add(envelope.instance_id ?? envelope.node_id);
   }
+  const unsuccessful: WorkflowsNodeEnvelopeV21[] = [];
   for (const envelope of resumeEnvelopes) {
     const id = envelope.instance_id ?? envelope.node_id;
     const checkpoint = nodes.get(envelope.node_id)?.kind === "checkpoint";
@@ -231,16 +245,25 @@ export async function scheduleWorkflowV21({
       fatal = new Error(`checkpoint instance ${id} cannot be re-evaluated: ${resumable}`);
       continue;
     }
-    if (envelope.status === "failed" && envelope.attempt < attemptsLimit) {
+    const guard = envelope.failure?.guard;
+    if (typeof guard === "string") {
+      if (guardResolved(guard)) {
+        // The undone attempt is set aside, so it neither counts nor blocks a later resume.
+        archiveResolvedGuard(runDir, envelope);
+        attempts.set(id, envelope.attempt - 1);
+        continue;
+      }
+      addCompleted(envelope);
+      fatal = new Error(guardMessage(id, failureMessage(envelope)));
+      continue;
+    }
+    // A thrown attempt produced no verdict and runs again; a node that finished keeps its result.
+    if (envelope.failure && envelope.attempt < attemptsLimit) {
       attempts.set(id, envelope.attempt);
       continue;
     }
     addCompleted(envelope);
-    if (envelope.status === "failed") {
-      fatal = new Error(
-        `workflow node instance ${id} exhausted retries: ${failureMessage(envelope) ?? "failed"}`,
-      );
-    }
+    if (!successful(envelope)) unsuccessful.push(envelope);
   }
   for (const node of workflow.nodes) {
     const instances = [...(byNode.get(node.id) ?? [])];
@@ -262,7 +285,8 @@ export async function scheduleWorkflowV21({
       if (latest === 1) continue;
       loopIterations.set(loop.id, latest);
       for (const member of members) {
-        const current = stored.some(
+        // Only a finished member counts: one whose last attempt threw has to run again.
+        const current = [...completed.values()].some(
           (envelope) => envelope.node_id === member && (envelope.loop_iteration ?? 1) === latest,
         );
         if (!current) expanded.delete(member);
@@ -299,20 +323,48 @@ export async function scheduleWorkflowV21({
     [...running.values()].some((entry) => entry.spec.node.id === nodeId);
   const nodePending = (nodeId: string): boolean =>
     [...pending.values()].some((spec) => spec.node.id === nodeId);
+  /** A restored quorum join is settled only once the reviewers that were still open have finished. */
   const isSettled = (nodeId: string): boolean =>
-    expanded.has(nodeId) && !nodeRunning(nodeId) && !nodePending(nodeId);
+    expanded.has(nodeId) &&
+    !nodeRunning(nodeId) &&
+    !nodePending(nodeId) &&
+    (nodes.get(nodeId)?.join !== "quorum" ||
+      predecessors(workflow, nodeId).every((edge) => isSettled(edge.from)));
+
+  /**
+   * Blocking findings of a node that finished without passing. They reach gates and joins only: for
+   * any other node the unmet condition must hold. Only the loop iteration in progress counts,
+   * because a repaired round's findings are settled.
+   */
+  function openDissent(edge: WorkflowEdge, envelope: WorkflowsNodeEnvelopeV21): boolean {
+    const loop = memberLoop.get(edge.from);
+    return (
+      ["gate", "join"].includes(nodes.get(edge.to)?.kind ?? "") &&
+      (!loop || (envelope.loop_iteration ?? 1) === loopIterations.get(loop.id)) &&
+      dissents(edge, envelope)
+    );
+  }
+
+  /**
+   * False for results of another round: inside a loop only the round in progress counts, and nodes
+   * outside a bounded loop see its last round, because earlier ones were repaired. The rounds of
+   * an until-dry loop add up, so nodes after it see them all.
+   */
+  function inCurrentRound(edge: WorkflowEdge, envelope: WorkflowsNodeEnvelopeV21): boolean {
+    const loop = memberLoop.get(edge.from);
+    if (!loop || (loop !== memberLoop.get(edge.to) && loop.loop?.mode === "until-dry")) return true;
+    return (envelope.loop_iteration ?? 1) === loopIterations.get(loop.id);
+  }
 
   function baseInputs(nodeId: string): WorkflowInput[] {
-    const loop = memberLoop.get(nodeId);
-    const iteration = loop ? loopIterations.get(loop.id) : null;
     return predecessors(workflow, nodeId)
       .filter((edge) => edge.type !== "stream")
       .flatMap((edge) =>
         nodeEnvelopes(edge.from)
           .filter(
             (envelope) =>
-              conditionMatches(edge, envelope) &&
-              (!loop || !memberLoop.has(edge.from) || envelope.loop_iteration === iteration),
+              (conditionMatches(edge, envelope) || openDissent(edge, envelope)) &&
+              inCurrentRound(edge, envelope),
           )
           .map((envelope) => ({ edge, envelope })),
       )
@@ -366,6 +418,7 @@ export async function scheduleWorkflowV21({
 
   function expandStreamMap(node: WorkflowNode, streamEdge: WorkflowEdge): void {
     for (const envelope of nodeEnvelopes(streamEdge.from).filter(successful)) {
+      if (!inCurrentRound(streamEdge, envelope)) continue;
       const key = envelope.item_key ?? envelope.instance_id;
       queue(node, {
         item: envelope.payload,
@@ -378,8 +431,10 @@ export async function scheduleWorkflowV21({
     if (isSettled(streamEdge.from)) expanded.add(node.id);
   }
 
+  /** A map with several inputs reads its items from the artifact edge, not from a sequence edge. */
   function mapItems(node: WorkflowNode, inputs: WorkflowInput[]): unknown[] {
-    const items = pointerValue(inputs[0]?.envelope?.payload, node.map?.source_pointer);
+    const source = inputs.find(({ edge }) => edge.type === "artifact") ?? inputs[0];
+    const items = pointerValue(source?.envelope?.payload, node.map?.source_pointer);
     if (!Array.isArray(items)) {
       throw new Error(`map ${node.id} source pointer must resolve to an array`);
     }
@@ -422,6 +477,7 @@ export async function scheduleWorkflowV21({
     const inputs = baseInputs(node.id);
     const items = mapItems(node, inputs);
     queueMapItems(node, items, inputs);
+    if (items.length === 0) emptyMaps.add(node.id);
     expanded.add(node.id);
     emit("map_expanded", { node_id: node.id, instances: items.length });
   }
@@ -432,6 +488,7 @@ export async function scheduleWorkflowV21({
     envelopes: WorkflowInput[],
     passed: WorkflowInput[],
     allSettled: boolean,
+    dissent: WorkflowInput[],
   ): Record<string, unknown> {
     const threshold = node.quorum?.threshold ?? 0;
     const groupState = (node.quorum?.groups ?? []).map((group) => {
@@ -444,9 +501,12 @@ export async function scheduleWorkflowV21({
       (group) => group.accepted + group.remaining < group.threshold,
     );
     if (passed.length >= threshold && groupsPassed) {
+      // The threshold says how many reviews must pass, not whose findings may be ignored: a slower
+      // reviewer can still report a blocking finding, so the join waits for all of them.
+      if (!allSettled) return { ready: false };
       return {
         ready: true,
-        inputs: passed,
+        inputs: [...passed, ...dissent],
         quorum: {
           threshold,
           passed: passed.length,
@@ -468,25 +528,22 @@ export async function scheduleWorkflowV21({
 
   function joinDecision(node: WorkflowNode): Record<string, unknown> {
     const edges = predecessors(workflow, node.id);
-    const loop = memberLoop.get(node.id);
-    const iteration = loop ? loopIterations.get(loop.id) : null;
     const envelopes = edges.flatMap((edge) =>
       nodeEnvelopes(edge.from)
-        .filter(
-          (envelope) =>
-            !loop || !memberLoop.has(edge.from) || envelope.loop_iteration === iteration,
-        )
+        .filter((envelope) => inCurrentRound(edge, envelope))
         .map((envelope) => ({ edge, envelope })),
     );
     const passed = envelopes.filter(({ edge, envelope }) => conditionMatches(edge, envelope));
+    const dissent = envelopes.filter(({ edge, envelope }) => openDissent(edge, envelope));
     const allSettled = edges.every((edge) => isSettled(edge.from));
     if (node.join === "all") {
       if (!allSettled) return { ready: false };
       // No matching input: skipped like v2.0/v2.2 (see discoverOrdinary), not run empty.
-      return passed.length ? { ready: true, inputs: passed } : { skip: true };
+      const inputs = [...passed, ...dissent];
+      return inputs.length ? { ready: true, inputs } : { skip: true };
     }
     if (node.join === "any") return anyJoinDecision(passed, allSettled);
-    return quorumDecision(node, edges, envelopes, passed, allSettled);
+    return quorumDecision(node, edges, envelopes, passed, allSettled, dissent);
   }
 
   function discoverJoin(node: WorkflowNode): void {
@@ -565,10 +622,76 @@ export async function scheduleWorkflowV21({
       });
   }
 
+  /** True when a failed attempt or verdict of this node does not end the run by itself. */
+  function toleratesFailure(node: WorkflowNode): boolean {
+    return node.failure_handling?.mode === "collect" || thresholdToleratesFailure(node);
+  }
+
+  /** A `failure` or `blocking-findings` edge is the workflow's own way to handle the failure. */
+  function hasRecoveryPath(node: WorkflowNode, envelope: WorkflowsNodeEnvelopeV21): boolean {
+    return workflow.edges.some(
+      (edge) =>
+        edge.from === node.id &&
+        ["artifact", "condition", "sequence"].includes(edge.type) &&
+        (edge.condition === "failure" || edge.condition === "blocking-findings") &&
+        conditionMatches(edge, envelope),
+    );
+  }
+
+  /**
+   * True when the run may go on after this node did not pass. A tolerated failure with blocking
+   * findings still needs an edge to a gate or join. An `any` join keeps its rule that the first
+   * success wins, so it ends there.
+   */
+  function failureHandled(node: WorkflowNode, envelope: WorkflowsNodeEnvelopeV21): boolean {
+    if (hasRecoveryPath(node, envelope)) return true;
+    if (!toleratesFailure(node)) return false;
+    if (envelope.failure || !(envelope.findings ?? []).some(findingBlocks)) return true;
+    return workflow.edges.some(
+      (edge) => edge.from === node.id && !isContextEdge(edge) && openDissent(edge, envelope),
+    );
+  }
+
+  /**
+   * Fails the run when a quorum join was decided without this reviewer's blocking finding. Runs of
+   * earlier versions could do that while a reviewer was still open.
+   */
+  function assertFindingDecided(envelope: WorkflowsNodeEnvelopeV21): void {
+    if (envelope.failure || !(envelope.findings ?? []).some(findingBlocks)) return;
+    const missed = workflow.edges.find(
+      (edge) =>
+        edge.from === envelope.node_id &&
+        nodes.get(edge.to)?.join === "quorum" &&
+        (edge.condition ?? "success") === "success" &&
+        inCurrentRound(edge, envelope) &&
+        nodeEnvelopes(edge.to)
+          .filter((join) => (join.loop_iteration ?? 1) === currentRound(edge.to))
+          .some((join) => {
+            const inputs = payloadField(join.payload, "inputs");
+            return (
+              Array.isArray(inputs) &&
+              !inputs.some((input) => payloadField(input, "digest") === envelope.output_digest)
+            );
+          }),
+    );
+    if (missed)
+      fatal ??= new Error(
+        `${envelope.instance_id} reported a blocking finding after ${missed.to} had been decided`,
+      );
+  }
+
+  function currentRound(nodeId: string): number {
+    const loop = memberLoop.get(nodeId);
+    return (loop && loopIterations.get(loop.id)) ?? 1;
+  }
+
   function collectPolicyError(node: WorkflowNode): string | null {
     const policy = node.failure_handling;
     if (policy?.mode !== "collect") return null;
-    const envelopes = nodeEnvelopes(node.id);
+    const loop = memberLoop.get(node.id);
+    const envelopes = nodeEnvelopes(node.id).filter(
+      (envelope) => !loop || (envelope.loop_iteration ?? 1) === loopIterations.get(loop.id),
+    );
     const failures = envelopes.filter((envelope) => !successful(envelope)).length;
     const maxFailures = valueOr(policy.max_failures, 0);
     const minimumSuccesses = valueOr(policy.minimum_successes, node.kind === "map" ? 1 : 0);
@@ -582,13 +705,13 @@ export async function scheduleWorkflowV21({
     return null;
   }
 
-  function advanceUntilDry(spec: PendingSpec, envelope: WorkflowsNodeEnvelopeV21): boolean {
+  function advanceUntilDry(node: WorkflowNode, envelope: WorkflowsNodeEnvelopeV21): boolean {
     const edge = workflow.edges.find(
-      (candidate) => candidate.from === spec.node.id && candidate.type === "loop-back",
+      (candidate) => candidate.from === node.id && candidate.type === "loop-back",
     );
     if (!edge) return false;
-    const loop = memberLoop.get(spec.node.id);
-    if (loop?.loop?.mode !== "until-dry") return false;
+    const loop = memberLoop.get(node.id);
+    if (loop?.loop?.mode !== "until-dry" || envelope.failure) return false;
     const convergence = deduplicateDiscovery(
       pointerValue(envelope.payload, loop.loop?.source_pointer),
       loop.loop?.stable_key_pointer ?? "",
@@ -615,7 +738,7 @@ export async function scheduleWorkflowV21({
     if (!target) throw new Error(`loop-back edge references unknown node ${edge.to}`);
     queue(target, {
       item: convergence.fresh,
-      parentNode: spec.node.id,
+      parentNode: node.id,
       inputs: [{ edge, envelope }],
     });
     expanded.add(target.id);
@@ -627,14 +750,14 @@ export async function scheduleWorkflowV21({
    * Restarts a bounded loop when its gate fails, reusing the v2.0 repair accounting. Returns
    * `repeat` after queueing a fresh iteration, or records why the loop is exhausted.
    */
-  function advanceBounded(spec: PendingSpec, envelope: WorkflowsNodeEnvelopeV21): LoopState {
-    if (spec.node.kind !== "gate" || successful(envelope)) return "none";
-    const loop = memberLoop.get(spec.node.id);
+  function advanceBounded(node: WorkflowNode, envelope: WorkflowsNodeEnvelopeV21): LoopState {
+    if (node.kind !== "gate" || successful(envelope)) return "none";
+    const loop = memberLoop.get(node.id);
     if (!loop?.loop || loop.loop.mode === "until-dry") return "none";
     const state = decideBoundedRepeat(ledger, loop.id, envelope, repairLimit);
     if (state !== "repeat") {
       loopStop = state;
-      emit("loop_exhausted", { node_id: spec.node.id, reason: state });
+      emit("loop_exhausted", { node_id: node.id, reason: state });
       return state;
     }
     for (const member of loop.loop.members) expanded.delete(member);
@@ -800,9 +923,9 @@ export async function scheduleWorkflowV21({
     } catch (error) {
       // A wait is resumable, and an attempt aborted by a stop or fatal failure is not recorded,
       // so neither consumes an attempt number.
-      if (isWorkflowWaiting(error) || abort.signal.aborted) throw error;
-      const terminal = (error as { workflowTerminal?: unknown } | null)?.workflowTerminal === true;
-      const envelope = failureEnvelope(base, error, terminal);
+      const failure = attemptFailure(error);
+      if (failure.waiting || (abort.signal.aborted && !failure.guard)) throw error;
+      const envelope = failureEnvelope(base, error, failure);
       persistEnvelope(runDir, envelope);
       emit("node_instance_attempt_failed", {
         node_id: spec.node.id,
@@ -811,7 +934,11 @@ export async function scheduleWorkflowV21({
         message: failureMessage(envelope),
       });
       // Checkpoints are evaluated once per pass; a resume re-evaluates them.
-      const retryable = !terminal && spec.node.kind !== "checkpoint" && attempt < attemptsLimit;
+      const retryable =
+        !failure.terminal &&
+        !failure.noRetry &&
+        spec.node.kind !== "checkpoint" &&
+        attempt < attemptsLimit;
       const stop = retryable ? budgetFor(isProviderKind(spec.node.kind)) : null;
       budgetStop ??= stop;
       if (retryable && !stopRequested() && !stop) return invoke(spec);
@@ -871,8 +998,77 @@ export async function scheduleWorkflowV21({
     return true;
   }
 
+  /** A skipped node can enable or skip nodes listed before it, so discovery runs until it settles. */
+  function discoverAll(): void {
+    let before: number;
+    do {
+      before = expanded.size + pending.size;
+      for (const node of workflow.nodes) discoverNode(node);
+    } while (expanded.size + pending.size !== before && !fatal);
+  }
+
+  function instanceFailure(id: string, envelope: WorkflowsNodeEnvelopeV21): Error {
+    const blocking = (envelope.findings ?? [])
+      .filter(findingBlocks)
+      .map((finding) => finding.summary ?? finding.id)
+      .filter((summary) => typeof summary === "string" && summary !== "");
+    const reason = failureMessage(envelope) ?? (blocking.join("; ") || envelope.status);
+    return new Error(`workflow node instance ${id} failed: ${reason}`);
+  }
+
+  /** Applies to restored verdicts what the main loop applies to fresh ones. */
+  function replayUnsuccessful(): void {
+    for (const envelope of unsuccessful) {
+      const node = nodes.get(envelope.node_id);
+      if (!node || fatal) continue;
+      const loop = memberLoop.get(node.id);
+      if (loop && (envelope.loop_iteration ?? 1) < (loopIterations.get(loop.id) ?? 1)) continue;
+      const collectionError = collectPolicyError(node);
+      if (collectionError) fatal = new Error(collectionError);
+      // The same order as in the main loop: a failed loop gate first starts the next round.
+      if (advanceBounded(node, envelope) !== "none") continue;
+      if (failureHandled(node, envelope)) continue;
+      fatal = instanceFailure(envelope.instance_id ?? envelope.node_id, envelope);
+    }
+  }
+
+  /**
+   * Replays the finished rounds of an until-dry loop: the keys already seen, the round in progress
+   * and, when that round had not started, the fresh items it starts with.
+   */
+  function restoreUntilDryLoops(): void {
+    for (const loop of workflow.nodes.filter((node) => node.loop?.mode === "until-dry")) {
+      const members = loop.loop?.members ?? [];
+      const edge = workflow.edges.find(
+        (candidate) => candidate.type === "loop-back" && members.includes(candidate.from),
+      );
+      const source = edge && nodes.get(edge.from);
+      if (!edge || !source) continue;
+      for (;;) {
+        const iteration = loopIterations.get(loop.id) ?? 1;
+        const finished = nodeEnvelopes(source.id).find(
+          (envelope) => (envelope.loop_iteration ?? 1) === iteration && successful(envelope),
+        );
+        if (!finished || !advanceUntilDry(source, finished) || fatal) break;
+      }
+      const iteration = loopIterations.get(loop.id) ?? 1;
+      for (const member of members) {
+        const recorded = nodeEnvelopes(member).some(
+          (envelope) => (envelope.loop_iteration ?? 1) === iteration,
+        );
+        // A map expands again, because some of its instances may be missing; finished ones stay.
+        if (recorded && nodes.get(member)?.kind !== "map") expanded.add(member);
+        else if (!nodePending(member)) expanded.delete(member);
+      }
+    }
+  }
+
   let throughReached = false;
   async function mainLoop(): Promise<"stopped" | "through" | "completed" | "exhausted"> {
+    restoreUntilDryLoops();
+    replayUnsuccessful();
+    for (const envelope of completed.values()) assertFindingDecided(envelope);
+    if (fatal) throw fatal;
     while (!isSettled(workflow.terminal_node) || running.size || pending.size) {
       if (stopRequested()) {
         abort.abort(new Error("workflow stop requested"));
@@ -885,8 +1081,10 @@ export async function scheduleWorkflowV21({
         await drainRunning();
         return "exhausted";
       }
-      for (const node of workflow.nodes) discoverNode(node);
+      discoverAll();
       if (fatal) throw fatal;
+      // Also true when a resume starts past the node or a condition routed around it.
+      if (through && isSettled(through)) throughReached = true;
       if (throughReached && running.size === 0) break;
       const writerRunning = [...running.values()].some(({ spec }) => spec.node.access === "write");
       const candidates = [...pending.values()].sort((left, right) =>
@@ -935,21 +1133,26 @@ export async function scheduleWorkflowV21({
       });
       streamSuccessors(settled.spec, settled.envelope);
       const loopContinued =
-        advanceUntilDry(settled.spec, settled.envelope) ||
-        advanceBounded(settled.spec, settled.envelope) !== "none";
+        advanceUntilDry(settled.spec.node, settled.envelope) ||
+        advanceBounded(settled.spec.node, settled.envelope) !== "none";
       const collectionError = collectPolicyError(settled.spec.node);
       if (collectionError) fatal = new Error(collectionError);
-      if (
+      if (typeof settled.envelope.failure?.guard === "string") {
+        fatal = new Error(
+          guardMessage(settled.spec.instance_id, failureMessage(settled.envelope) ?? "failed"),
+        );
+      } else if (settled.envelope.failure?.containment_uncertain === true) {
+        // Its process may still be running, so nothing else may start in this worktree.
+        fatal = instanceFailure(settled.spec.instance_id, settled.envelope);
+      } else if (
         !successful(settled.envelope) &&
-        settled.spec.node.failure_handling?.mode !== "collect" &&
-        !thresholdToleratesFailure(settled.spec.node) &&
+        !failureHandled(settled.spec.node, settled.envelope) &&
         !loopContinued &&
         !budgetStop
       ) {
-        fatal = new Error(
-          `workflow node instance ${settled.spec.instance_id} failed: ${failureMessage(settled.envelope) ?? "failed"}`,
-        );
+        fatal = instanceFailure(settled.spec.instance_id, settled.envelope);
       }
+      assertFindingDecided(settled.envelope);
       // A map or stream node is through only when every one of its instances has settled.
       if (through && isSettled(through)) throughReached = true;
     }
@@ -984,7 +1187,12 @@ export async function scheduleWorkflowV21({
   }
   if (outcome !== "completed") return { status: outcome, completed, workflow_digest: workflowHash };
   if (!nodeEnvelopes(workflow.terminal_node).some(successful)) {
-    throw new Error(`workflow terminal node ${workflow.terminal_node} did not complete`);
+    const empty = [...emptyMaps].sort();
+    throw new Error(
+      empty.length
+        ? `workflow stopped with nothing to verify: map ${empty.join(", ")} received no items, so the steps after it did not run`
+        : `workflow terminal node ${workflow.terminal_node} did not complete`,
+    );
   }
   emit("workflow_completed", { node_id: workflow.terminal_node });
   return { status: "completed", completed, workflow_digest: workflowHash };

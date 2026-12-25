@@ -38,7 +38,8 @@ Key options:
   `Nothing to change.` and creates no recovery ref and pushes nothing
 - `--target "Name <email>"`: remove this co-author identity; repeatable
 - `--push`: push rewritten history with an exact pre-rewrite upstream OID lease
-- `--no-push`: rewrite locally only (default)
+- `--no-push`: rewrite locally only (default; `defaults.noPush: false` in a
+  config file also enables pushing)
 - `--dry-run`: walk history and report how many commits and signatures would
   change, without writing objects or moving refs (the default without
   `--apply`)
@@ -60,7 +61,27 @@ Name repositories from one source only: config `repos`, `--repos-file`, or
 `url path` pairs on the command line. Mixing sources is an error.
 
 Only the targeted `Co-authored-by:` line is removed; the paragraphs and
-indentation around it stay as they were.
+indentation around it stay as they were. A line that starts with the trailer and
+continues with other text is left unchanged and reported.
+
+## Publishing after a local rewrite
+
+`--push` requires a branch that is in sync with its upstream, so it cannot
+publish a rewrite that an earlier local `--apply` made. After a local rewrite of
+a branch with a matching upstream, the cleaner prints the two commands to use:
+
+```text
+git -C <path> push --force-with-lease=<upstream-ref>:<old-upstream-OID> <remote> <rewritten-OID>:<upstream-ref>
+git -C <path> update-ref <branch-ref> <recovery-ref> <rewritten-OID>
+```
+
+The first publishes the rewrite only if the remote branch has not moved. The
+second moves the local branch back to the original commit and fails if the
+branch has moved since the rewrite. If the branch had commits that were never
+pushed, the publish command publishes them too; a warning with their number is
+printed before it. No publish command is printed when the upstream holds commits
+that the branch lacks, is a local branch, or has no tracking ref. With `--delete-recovery-branch`
+there is no recovery ref and no restore command.
 
 Accepted repository URLs:
 
@@ -112,7 +133,9 @@ Example: [coauthor-trailer-cleaner.example.json](coauthor-trailer-cleaner.exampl
 ## Safety Model
 
 - is a dry run by default; rewriting requires `--apply`, and remote mutation
-  additionally requires `--push`
+  additionally requires `--push` or `defaults.noPush: false` in the config file
+- refuses `--apply` when the checkout has GitHub remotes and none of them
+  matches the given repository URL (a dry run warns)
 - pushes the recovery backup only with `--allow-backup-push` or when pushing
   is enabled
 - rejects detached HEAD
@@ -125,6 +148,13 @@ Example: [coauthor-trailer-cleaner.example.json](coauthor-trailer-cleaner.exampl
 - creates a uniquely named recovery ref under
   `refs/coauthor-trailer-cleaner/recovery/<suffix>` for the current run
 - lists, after a run, any remaining refs that still contain rewritten commits
+- names the recovery and transaction refs in every error raised after they were
+  created, and lists refs left under `refs/coauthor-trailer-cleaner/` by earlier
+  runs; it does not delete them
+- asks the remote with `ls-remote` after a failed push; if the remote already
+  holds the rewritten commit, the push counts as done, and if the remote cannot
+  be read, the local branch is restored and the remote state is reported as
+  unknown
 - transforms raw commit objects and keeps a private ref pinned to the captured
   original OID; the branch is promoted only by an exact compare-and-swap
 - revalidates the branch, HEAD, index, and worktree immediately before the
@@ -150,6 +180,11 @@ A private prepared-phase Git hook checks the captured HEAD attachment while
 Git holds the ref locks. Existing reference-transaction hooks still receive
 their phases and input. A concurrent branch switch aborts promotion, rollback
 or cleanup and retains recovery refs.
+
+Git notes are keyed by commit id and are not copied to rewritten commits; the
+cleaner counts the affected commits, also in the dry run. Reftable repositories
+are refused before any change. A `mergetag` header is kept when the tagged
+parent keeps its id.
 
 Signatures on changed commits cannot remain valid. The cleaner strips those
 invalid signatures, reports their count, and leaves signatures on unchanged

@@ -1,7 +1,7 @@
 ---
 status: experimental
 owner: orchestration
-last_reviewed: 2026-08-04
+last_reviewed: 2026-12-25
 source_of_truth: apps/platform
 evidence_links: ../reference/claims/claims-ledger.md
 ---
@@ -21,6 +21,8 @@ only, `platform.development = true` with `platform.allowInsecureAuth = true`
 (which in turn requires a literal loopback `server.host` and
 `server.publicBaseUrl`).
 
+- `server.publicBaseUrl` must be an origin: no path, query, fragment or
+  credentials. A trailing slash is removed.
 - Without `platform.allowInsecureHttp`, `server.publicBaseUrl` must be an
   `https://` URL.
 - With `[oidc]`, the `database.url` must use `sslmode=verify-full`.
@@ -93,8 +95,13 @@ From `apps/platform/`, review the checked-in development-only
 loopback-published dependencies:
 
 ```bash
-docker compose -f compose.yaml up -d postgres minio minio-init
+docker compose -f compose.yaml up -d --wait postgres
+docker compose -f compose.yaml up -d minio minio-init
 ```
+
+`--wait` returns once the PostgreSQL healthcheck passes, so that `migrate`
+finds a server that accepts connections. It is not used for `minio-init`, which
+exits after it has created the bucket.
 
 Run migrations, diagnostics and the control process on the host with the
 checked-in loopback-only configuration. The control process's S3 client uses the
@@ -110,6 +117,9 @@ npm run control -- migrate
 npm run control -- doctor
 npm run control -- serve
 ```
+
+The control process needs a direct PostgreSQL connection or a pooler in session
+mode: claim waiting uses `LISTEN`, which transaction pooling does not support.
 
 The control process never applies migrations automatically. Verify that all
 migrations completed before serving work:

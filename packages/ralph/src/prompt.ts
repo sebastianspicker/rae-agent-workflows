@@ -68,7 +68,10 @@ function ecosystemChecks(repoRoot: string, ecosystem: string): string[] {
       return ["pyproject.toml", "requirements.txt", "requirements-dev.txt"].some((name) =>
         existsSync(join(repoRoot, name)),
       )
-        ? ["[python] command: python3 -m ruff check .", "[python] command: python3 -m pytest -q"]
+        ? [
+            "[python] command: python3 -m ruff check .",
+            "[python] command: python3 -m pytest -q -p no:cacheprovider",
+          ]
         : [];
     case "go":
       return existsSync(join(repoRoot, "go.mod")) ? ["[go] command: go test ./..."] : [];
@@ -80,9 +83,15 @@ function ecosystemChecks(repoRoot: string, ecosystem: string): string[] {
 }
 
 function detectedChecks(repoRoot: string, order?: string[]): string[] {
-  return [
-    ...new Set(detectionOrder(order).flatMap((ecosystem) => ecosystemChecks(repoRoot, ecosystem))),
-  ];
+  const checks = detectionOrder(order).flatMap((ecosystem) => {
+    try {
+      return ecosystemChecks(repoRoot, ecosystem);
+    } catch {
+      // An unreadable or symlinked build file only loses its suggestions.
+      return [];
+    }
+  });
+  return [...new Set(checks)];
 }
 
 /** Story fields rendered as data; they never precede or override the policy and guardrails. */
@@ -139,7 +148,7 @@ export function buildPrompt(
                 ]
               : []),
           ];
-  const detected = detectedChecks(toolRoot, lintOrder);
+  const detected = mode === "audit" ? [] : detectedChecks(toolRoot, lintOrder);
   const checks =
     mode === "audit"
       ? ""

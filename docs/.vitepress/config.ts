@@ -12,14 +12,27 @@ export default defineConfig({
   outDir: resolve(import.meta.dirname, "../../site"),
   srcExclude: ["agent/**", "archive/**"],
   rewrites: { "INDEX.md": "index.md" },
-  head: [["link", { rel: "icon", href: "/rae-agent-workflows/docs/assets/brand/rae-mark.svg" }]],
+  head: [
+    [
+      "link",
+      {
+        rel: "icon",
+        type: "image/svg+xml",
+        href: "/rae-agent-workflows/docs/assets/brand/favicon.svg",
+      },
+    ],
+  ],
   markdown: { math: true },
   themeConfig: {
-    logo: "/assets/brand/rae-mark.svg",
+    logo: {
+      light: "/assets/brand/rae-mark-light.svg",
+      dark: "/assets/brand/rae-mark-dark.svg",
+      alt: "",
+    },
     siteTitle: "RAE",
     sidebar: navigation,
     nav: [
-      { text: "Guide", link: "/" },
+      { text: "Start", link: "/" },
       { text: "Tutorials", link: "/tutorials/graph-engineering-with-rae" },
       { text: "Reference", link: "/reference/repo-map" },
       { text: "GitHub", link: "https://github.com/sebastianspicker/rae-agent-workflows" },
@@ -34,5 +47,9 @@ export default defineConfig({
     cpSync(resolve(import.meta.dirname, "../assets"), resolve(site.outDir, "assets"), {
       recursive: true,
     });
+    cpSync(
+      resolve(import.meta.dirname, "../../apps/operator/static/favicon.svg"),
+      resolve(site.outDir, "assets/brand/favicon.svg"),
+    );
   },
 });

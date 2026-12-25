@@ -1,3 +1,4 @@
+# Declarative: no RAE code reads or enforces this file.
 # Keep trace parsing offline and prevent mutation of the mounted workspace.
 network:
   allow: []

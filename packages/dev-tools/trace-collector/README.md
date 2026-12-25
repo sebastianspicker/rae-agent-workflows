@@ -10,8 +10,13 @@ input and writes a run-result envelope to standard output.
 Build the package before invoking its compiled entry point:
 
 ```bash
-echo '{ ... }' | node dist/index.js
+echo '{ ... }' | WORKSPACE_ROOT=/path/to/repository node dist/index.js
 ```
+
+`trace_path` is resolved below `WORKSPACE_ROOT`; `schema_ref` below
+`RAE_TOOL_ROOT`, or `WORKSPACE_ROOT` when that is unset. Both default to
+`/workspace`, the mount point of the container image. A trace that was read
+exits 0 even when `valid` is false; an error envelope (`success: false`) exits 1.
 
 ## Input
 
@@ -24,7 +29,8 @@ Every event must be a JSON object. Trace files larger than 64 MiB are rejected.
 ## Output
 
 - `valid` flag
-- list of `issues`
+- list of `issues`, including an empty trace and a `phase_start` or `phase_end`
+  without its counterpart
 - summary metrics for event and gate counts, phase duration, tokens, cost,
   failures, and retries
 

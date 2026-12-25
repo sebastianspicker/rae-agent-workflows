@@ -175,50 +175,41 @@ export function hasDependencyCycle(
   return false;
 }
 
-function traversedEvidenceKinds(
-  requirementId: string,
-  adjacency: ReadonlyMap<string, string[]>,
-  byId: ReadonlyMap<string, GraphGraphNode>,
-): Set<string> {
-  const seen = new Set([requirementId]);
-  let frontier: string[] = [requirementId];
-  for (let depth = 0; depth < 12 && frontier.length; depth++) {
-    const next: string[] = [];
-    for (const id of frontier)
-      for (const neighbor of adjacency.get(id) ?? [])
-        if (!seen.has(neighbor)) {
-          seen.add(neighbor);
-          next.push(neighbor);
-        }
-    frontier = next;
-  }
-  const kinds = new Set<string>();
-  for (const id of seen) {
-    const kind = byId.get(id)?.kind;
-    if (kind) kinds.add(kind);
-  }
-  return kinds;
-}
-
-function mustRequirementPathIssues(
+/**
+ * A requirement needs its own covering task and a test that verifies it or that task. Plans do not
+ * name the command of a test, so the passing command and the gate are only required per run.
+ */
+export function mustRequirementPathIssues(
   nodes: readonly GraphGraphNode[],
   edges: readonly GraphGraphEdge[],
 ): string[] {
-  const adjacency = new Map<string, string[]>();
-  for (const edge of edges) {
-    if (!adjacency.has(edge.from)) adjacency.set(edge.from, []);
-    if (!adjacency.has(edge.to)) adjacency.set(edge.to, []);
-    adjacency.get(edge.from)?.push(edge.to);
-    adjacency.get(edge.to)?.push(edge.from);
-  }
-  const byId = new Map(nodes.map((node) => [node.logical_id, node]));
-  const requiredKinds = ["PlanTask", "TestCase", "CommandExecution", "GateDecision"];
+  const kinds = new Map(nodes.map((node) => [node.logical_id, node.kind]));
+  const citing = (kind: string, sourceKind: string, targets: ReadonlySet<string>): Set<string> =>
+    new Set(
+      edges
+        .filter(
+          (edge) =>
+            edge.kind === kind && kinds.get(edge.from) === sourceKind && targets.has(edge.to),
+        )
+        .map((edge) => edge.from),
+    );
+  const missingInRun = [
+    ...(nodes.some((node) => node.kind === "CommandExecution" && node.attributes.status === "pass")
+      ? []
+      : ["passing CommandExecution"]),
+    ...(nodes.some((node) => node.kind === "GateDecision") ? [] : ["GateDecision"]),
+  ];
   const issues: string[] = [];
   for (const requirement of nodes.filter(
     (node) => node.kind === "Requirement" && node.attributes.priority === "must",
   )) {
-    const found = traversedEvidenceKinds(requirement.logical_id, adjacency, byId);
-    const missing = requiredKinds.filter((kind) => !found.has(kind));
+    const tasks = citing("COVERS", "PlanTask", new Set([requirement.logical_id]));
+    const tests = citing("VERIFIES", "TestCase", new Set([requirement.logical_id, ...tasks]));
+    const missing = [
+      ...(tasks.size ? [] : ["PlanTask"]),
+      ...(tests.size ? [] : ["TestCase"]),
+      ...missingInRun,
+    ];
     if (missing.length)
       issues.push(
         `MUST requirement lacks traversable evidence path (${missing.join(", ")}): ${requirement.logical_id}`,

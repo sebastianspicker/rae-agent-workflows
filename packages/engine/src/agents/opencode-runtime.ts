@@ -98,9 +98,13 @@ function initializeDirectories(root: string): OpenCodeRuntimePaths {
 }
 
 function configuredAuthSource(env: NodeJS.ProcessEnv, authPath?: string): string {
-  return (
-    authPath ?? resolve(env.HOME ? resolve(env.HOME) : homedir(), ".local/share/opencode/auth.json")
-  );
+  if (authPath) return authPath;
+  // OpenCode follows the XDG rules, where a relative value is invalid and ignored.
+  const data =
+    env.XDG_DATA_HOME && isAbsolute(env.XDG_DATA_HOME)
+      ? env.XDG_DATA_HOME
+      : resolve(env.HOME ? resolve(env.HOME) : homedir(), ".local/share");
+  return resolve(data, "opencode/auth.json");
 }
 
 function initializeAuth(runtime: OpenCodeRuntimePaths, authSource: string): string | undefined {

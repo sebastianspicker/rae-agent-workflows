@@ -59,6 +59,33 @@ function closeFailedResponse(res: ServerResponse) {
   if (!res.destroyed) res.destroy();
 }
 
+/** jsonb rejects U+0000 and unpaired surrogates, which would otherwise surface as a 500. */
+function assertStorableText(input: unknown) {
+  // An explicit stack: JSON may nest deeper than the call stack allows.
+  const pending: unknown[] = [input];
+  while (pending.length) {
+    const value = pending.pop();
+    if (typeof value === "string") {
+      // In a /u regex a surrogate class matches only unpaired surrogates.
+      if (value.includes("\0") || /\p{Surrogate}/u.test(value))
+        throw Object.assign(new Error("strings must not contain U+0000 or unpaired surrogates"), {
+          statusCode: 400,
+        });
+    } else if (value && typeof value === "object")
+      for (const [name, item] of Object.entries(value)) pending.push(name, item);
+  }
+}
+
+/** Null for a target that cannot be parsed or holds a backslash, which URL parsing treats as "/". */
+function requestTarget(url = "/") {
+  if (url.includes("\\")) return null;
+  try {
+    return new URL(url, "http://localhost");
+  } catch {
+    return null;
+  }
+}
+
 function key(req: IncomingMessage) {
   const value = req.headers["idempotency-key"];
   if (typeof value !== "string" || !/^[\x21-\x7e]{1,200}$/.test(value))
@@ -67,6 +94,9 @@ function key(req: IncomingMessage) {
 }
 
 const EVENT_PAGE_SIZE = 100;
+const EVENT_STREAM_LIFETIME_MS = 30 * 60 * 1000;
+/** A client that accepts no bytes for this long loses its connection and frees its stream slot. */
+const EVENT_STREAM_DRAIN_TIMEOUT_MS = 30_000;
 /** Idle SSE streams send a comment at this interval so proxies keep the connection open. */
 const EVENT_STREAM_PING_MS = 15_000;
 /** An idle stream polls less often, doubling its interval up to this cap. */
@@ -95,12 +125,19 @@ function eventStreamRefusal(
 function writeWithBackpressure(
   res: ServerResponse,
   chunk: string,
-  signal: AbortSignal | null = null,
+  signal: AbortSignal | null,
+  drainTimeoutMs: number,
 ) {
   if (signal?.aborted || res.destroyed || res.writableEnded) return Promise.resolve(false);
   if (res.write(chunk)) return Promise.resolve(true);
   return new Promise<boolean>((resolve) => {
+    const stalled = setTimeout(() => {
+      cleanup();
+      res.destroy();
+      resolve(false);
+    }, drainTimeoutMs);
     const cleanup = () => {
+      clearTimeout(stalled);
       res.off("drain", onDrain);
       res.off("close", onClose);
       res.off("error", onClose);
@@ -144,6 +181,10 @@ export async function streamRunEvents(
   fromId: string | number = 0,
   signal: AbortSignal | null = null,
   pingIntervalMs = EVENT_STREAM_PING_MS,
+  {
+    lifetimeMs = EVENT_STREAM_LIFETIME_MS,
+    drainTimeoutMs = EVENT_STREAM_DRAIN_TIMEOUT_MS,
+  }: { lifetimeMs?: number; drainTimeoutMs?: number } = {},
 ) {
   // The close listener exists before the first await, so a client that leaves during the first
   // page is noticed and its slot is released instead of leaking until the deadline.
@@ -178,7 +219,9 @@ export async function streamRunEvents(
     "cache-control": "no-store",
     connection: "keep-alive",
   });
-  const deadline = Date.now() + 30 * 60 * 1000;
+  const write = (chunk: string) => writeWithBackpressure(res, chunk, signal, drainTimeoutMs);
+  const deadline = Date.now() + lifetimeMs;
+  let finished = false;
   let lastWrite = Date.now();
   const basePollMs = Math.min(1000, pingIntervalMs);
   let pollMs = basePollMs;
@@ -187,11 +230,7 @@ export async function streamRunEvents(
       for (const event of page.events) {
         const eventId = streamEventCursor(event.id);
         if (
-          !(await writeWithBackpressure(
-            res,
-            `id: ${eventId}\nevent: rae-event\ndata: ${JSON.stringify(event)}\n\n`,
-            signal,
-          ))
+          !(await write(`id: ${eventId}\nevent: rae-event\ndata: ${JSON.stringify(event)}\n\n`))
         ) {
           closed = true;
           break;
@@ -206,11 +245,14 @@ export async function streamRunEvents(
         const run = await store.getRun(runId);
         if (!run || ["succeeded", "failed", "cancelled"].includes(run.state)) {
           page = await read();
-          if (!page.events.length) break;
+          if (!page.events.length) {
+            finished = true;
+            break;
+          }
           continue;
         }
         if (Date.now() - lastWrite >= pingIntervalMs) {
-          if (!(await writeWithBackpressure(res, ": ping\n\n", signal))) {
+          if (!(await write(": ping\n\n"))) {
             closed = true;
             break;
           }
@@ -222,12 +264,13 @@ export async function streamRunEvents(
       }
       page = await read();
     }
+    // Tells a timed end apart from a finished run; the client resumes with Last-Event-ID.
+    if (!finished && !closed && !signal?.aborted && Date.now() >= deadline)
+      await write("event: reconnect\ndata: {}\n\n");
   } catch (error) {
     if (error instanceof EventPageError && !closed && !signal?.aborted)
-      await writeWithBackpressure(
-        res,
+      await write(
         `event: error\ndata: ${JSON.stringify({ error: error.code, message: error.message })}\n\n`,
-        signal,
       );
     else {
       closed = true;
@@ -261,8 +304,10 @@ export async function handlePlatformRequest(
   const started = Date.now();
   const span = traceparent(req.headers.traceparent);
   res.setHeader("traceparent", span);
+  const target = requestTarget(req.url);
+  const route = target?.pathname ?? "invalid";
   try {
-    const route = new URL(req.url ?? "/", "http://localhost").pathname;
+    if (!target) return send(res, 400, { error: "invalid request target" });
     if (req.method === "GET" && route === "/healthz")
       return send(res, 200, { status: "ok", experimental: true });
     if (req.method === "GET" && route === "/readyz")
@@ -285,6 +330,7 @@ export async function handlePlatformRequest(
 
     const principal = await authenticate(req.headers.authorization);
     const input = ["POST", "PUT", "PATCH"].includes(req.method ?? "") ? await body(req) : {};
+    assertStorableText(input);
 
     if (req.method === "POST" && route === "/api/v2/revisions") {
       requireScope(principal, "rae.policy.write");
@@ -372,7 +418,7 @@ export async function handlePlatformRequest(
         return send(res, 404, { error: "run not found" });
       if (req.method === "GET" && !match[2]) return send(res, 200, run);
       if (req.method === "GET" && match[2] === "events") {
-        const eventUrl = new URL(req.url ?? "/", "http://localhost");
+        const eventUrl = target;
         if (eventUrl.searchParams.get("stream") === "true") {
           const refusal = eventStreamRefusal(activeEventStreams, principal.sub, eventStreamLimits);
           if (refusal) return send(res, 503, { error: refusal }, { "retry-after": "5" });
@@ -385,7 +431,7 @@ export async function handlePlatformRequest(
               res,
               store,
               run.id,
-              streamEventCursor(eventUrl.searchParams.get("from")),
+              streamEventCursor(eventUrl.searchParams.get("from") ?? req.headers["last-event-id"]),
               stream.abort.signal,
             );
           } catch (error) {
@@ -565,7 +611,12 @@ export async function handlePlatformRequest(
         return send(res, 404, { error: "artifact not found" });
       return send(res, 200, await artifactService.download({ artifact }));
     }
-    if (req.method === "POST" && route === "/mcp")
+    if (route === "/mcp" && (req.method === "GET" || req.method === "DELETE"))
+      return send(res, 405, { error: "method not allowed" }, { allow: "POST" });
+    if (req.method === "POST" && route === "/mcp") {
+      // One batch would multiply the per-call response budget; the protocol dropped batching.
+      if (Array.isArray(input))
+        return send(res, 400, { error: "JSON-RPC batches are not supported" });
       return handleStreamableMcp({
         request: req,
         response: res,
@@ -574,12 +625,13 @@ export async function handlePlatformRequest(
         principal,
         errorStatus,
         logger,
+        traceparent: span,
       });
+    }
     return send(res, 404, { error: "not found" });
   } catch (error) {
     const status = errorStatus(error);
     if (status === 409) metrics.leaseFailures += 1;
-    const route = new URL(req.url ?? "/", "http://localhost").pathname;
     logger("warn", "platform request failed", {
       route,
       status,
@@ -606,7 +658,6 @@ export async function handlePlatformRequest(
     );
   } finally {
     metrics.observe(req.method ?? "UNKNOWN", res.statusCode || 500, Date.now() - started);
-    const route = new URL(req.url ?? "/", "http://localhost").pathname;
     logger("info", "platform request", {
       route,
       status: res.statusCode,

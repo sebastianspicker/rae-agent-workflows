@@ -1,173 +1,79 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#0e171c">
-    <meta name="color-scheme" content="light dark">
-    <meta
-      name="description"
-      content="RAE operator screenshot tour: workflows, evidence references, and human checkpoints shown against a browser-only mock."
-    >
-    <title>RAE operator — screenshot tour</title>
+    <meta name="description" content="Two captures of the RAE console with fixture data.">
+    <title>RAE console: screenshots</title>
     <link rel="icon" href="../favicon.svg" type="image/svg+xml">
     <link rel="stylesheet" href="../styles.css">
     <style>
       .tour {
-        width: min(72rem, 100%);
+        display: grid;
+        gap: var(--s6);
+        max-width: 72rem;
         margin: 0 auto;
-        padding: 2.5rem 1.25rem 4rem;
-      }
-      .tour-header {
-        display: flex;
-        flex-wrap: wrap;
-        align-items: flex-end;
-        justify-content: space-between;
-        gap: 1rem 1.5rem;
-        padding-bottom: 1.5rem;
-        border-bottom: 1px solid var(--line);
-      }
-      .tour-kicker {
-        margin: 0 0 0.35rem;
-        color: var(--mute);
-        font-family: var(--mono);
-        font-size: var(--t-xs);
-        letter-spacing: 0.08em;
-        text-transform: uppercase;
+        padding: var(--s7) var(--gutter);
       }
       .tour h1 {
+        font-size: var(--t-2xl);
+      }
+      .tour p {
+        max-width: 44rem;
+        margin: var(--s2) 0 0;
+      }
+      .tour-captures {
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--s5);
+        align-items: flex-start;
+      }
+      .tour figure {
+        flex: 1 1 14rem;
         margin: 0;
-        font-size: clamp(1.6rem, 4vw, 2.4rem);
-        letter-spacing: -0.01em;
       }
-      .tour-lead {
-        max-width: 46rem;
-        margin: 0.75rem 0 0;
-        color: var(--ink-2);
-        line-height: 1.6;
+      .tour figure:first-child {
+        flex: 3 1 30rem;
       }
-      .tour-cta {
-        display: inline-block;
-        padding: 0.7rem 1.15rem;
-        border: 1px solid var(--trace);
-        border-radius: 0.5rem;
-        background: var(--trace-wash);
-        color: var(--ink);
-        font-family: var(--mono);
-        font-size: var(--t-xs);
-        letter-spacing: 0.04em;
-        text-decoration: none;
-        white-space: nowrap;
-      }
-      .tour-cta:hover,
-      .tour-cta:focus-visible {
-        border-color: var(--ink);
-        outline: 2px solid var(--trace);
-        outline-offset: 2px;
-      }
-      .tour-section {
-        margin-top: 2.75rem;
-      }
-      .tour-section h2 {
-        margin: 0 0 0.5rem;
-        font-size: 1.15rem;
-      }
-      .tour-section p {
-        max-width: 52rem;
-        margin: 0 0 1rem;
-        color: var(--ink-2);
-        line-height: 1.6;
-      }
-      .tour-grid {
-        display: grid;
-        grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
-        gap: 1.25rem;
-        align-items: start;
-      }
-      .tour-figure {
-        margin: 0;
-        border: 1px solid var(--line);
-        border-radius: 0.75rem;
-        background: var(--surface);
-        box-shadow: var(--lift);
-        overflow: hidden;
-      }
-      .tour-figure img {
+      .tour img {
         display: block;
         width: 100%;
         height: auto;
-      }
-      .tour-figure figcaption {
-        padding: 0.75rem 0.9rem;
-        border-top: 1px solid var(--line);
-        color: var(--mute);
-        font-size: var(--t-xs);
-      }
-      .tour-note {
-        margin-top: 2.5rem;
-        padding: 0.9rem 1.1rem;
         border: 1px solid var(--line);
-        border-left: 3px solid var(--hold);
-        border-radius: 0.5rem;
-        background: var(--sunk);
-        color: var(--ink-2);
-        font-size: var(--t-xs);
-        line-height: 1.55;
       }
-      @media (max-width: 900px) {
-        .tour-grid {
-          grid-template-columns: minmax(0, 1fr);
-        }
+      .tour figcaption {
+        margin-top: var(--s2);
+        color: var(--ink-2);
+        font-size: var(--t-sm);
       }
     </style>
   </head>
   <body>
     <main class="tour">
-      <header class="tour-header">
-        <div>
-          <p class="tour-kicker">RAE operator</p>
-          <h1>Screenshot tour</h1>
-          <p class="tour-lead">
-            The loopback operator turns local run state into a review surface.
-            This tour shows the workflow editor against sanitized fixture data.
-            It is a static capture, not evidence from a live run.
-          </p>
-        </div>
-        <a class="tour-cta" href="../index.html">Open the interactive demo</a>
-      </header>
-
-      <section class="tour-section">
-        <h2>Workflow editor: desktop</h2>
+      <header>
+        <h1>The RAE console</h1>
         <p>
-          Author and validate revision-controlled workflows. The registry pins an
-          active revision and digest, the graph shows node tiers and access, and
-          the inspector exposes budgets, loop bounds, quorum, and gate flags.
+          A run that waits for a release decision, with fixture data. The
+          <a href="../index.html">interactive demo</a> shows the same screen in your browser. It has no
+          repository access and makes no backend calls.
         </p>
-        <div class="tour-grid">
-          <figure class="tour-figure">
-            <img
-              src="./screenshots/evidence-dossier-desktop.png"
-              alt="RAE operator workflow editor on desktop, showing a release-discovery loop graph, structured authoring controls, and the inspector panel."
-            >
-            <figcaption>Desktop fixture · 1360&nbsp;px viewport</figcaption>
-          </figure>
-          <figure class="tour-figure">
-            <img
-              src="./screenshots/evidence-dossier-mobile.png"
-              alt="RAE operator workflow editor on a narrow mobile viewport, with evidence stacked ahead of decisions."
-            >
-            <figcaption>Mobile fixture · 390&nbsp;px viewport</figcaption>
-          </figure>
-        </div>
-      </section>
-
-      <p class="tour-note">
-        The interactive demo is a real browser surface using the same static UI,
-        but its data, API responses, and mutations live only in the browser. It
-        has no repository or filesystem access, makes no backend calls, and
-        exposes no live or publish controls. The full operator is
-        bearer-authenticated, same-origin, and loopback-only.
-      </p>
+      </header>
+      <div class="tour-captures">
+        <figure>
+          <img
+            src="./screenshots/run-decision-desktop.png"
+            alt="Console at 1440 pixels: the run list on the left, the pending release decision with its rationale field at the top, and the recorded steps below."
+          >
+          <figcaption>1440 px wide</figcaption>
+        </figure>
+        <figure>
+          <img
+            src="./screenshots/run-decision-mobile.png"
+            alt="The same run at 390 pixels: task, decision and rationale field fit on the first screen."
+          >
+          <figcaption>390 px wide</figcaption>
+        </figure>
+      </div>
     </main>
   </body>
 </html>

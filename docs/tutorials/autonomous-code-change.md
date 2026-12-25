@@ -45,8 +45,29 @@ npm run rae -- agent run \
 With `before-mutation-and-ship` the run pauses before the first writable node
 and again at the `release-checkpoint` node before completion. Without the flag
 the CLI uses `before-mutation`, which pauses only before the first writable
-node; `none` never pauses. Resolve a pause in the operator console or with
-`npm run rae -- agent resolve-checkpoint`, then `agent resume` the run.
+node; `none` never pauses.
+
+Resolve a pause in the operator console or on the command line. `agent status`
+lists the checkpoint; `--decision-id` is any new identifier of yours, and
+repeating a command with the same one changes nothing:
+
+```bash
+npm run rae -- agent status --project-root /path/to/target-repo --run-id <run-id>
+
+npm run rae -- agent resolve-checkpoint \
+  --project-root /path/to/target-repo \
+  --run-id <run-id> \
+  --checkpoint-id <checkpoint-id-from-status> \
+  --decision approved \
+  --decision-id first-approval \
+  --actor "$USER" \
+  --rationale "The plan stays within the health endpoint"
+
+npm run rae -- agent resume --project-root /path/to/target-repo --run-id <run-id>
+```
+
+`--decision` also accepts `rejected` and `escalated`; both end the run. The
+release checkpoint is resolved the same way with its own checkpoint ID.
 
 RAE creates a `pipeline/<run-id>` branch in a worktree under the target's Git
 metadata directory (`.git/rae-worktrees/<run-id>`) by default. The target's
@@ -89,9 +110,9 @@ verified completed-run outcomes and quarantines model-proposed candidates. The
 default `off` mode performs no graph read or memory write. Graph context cannot
 broaden the plan's owned paths or change a gate or checkpoint.
 
-![Deterministic output from `npm run rae -- agent --help` showing the
-isolated-worktree default, sandbox modes, prohibited actions, and
-command-provider opt-in.](../assets/screenshots/rae-agent-safety.svg)
+`npm run rae -- agent --help` lists all options and ends with the safety
+defaults: an isolated worktree, provider sandboxes, the prohibited actions, and
+the explicit opt-in for the test-only `command` provider.
 
 Provider-backed Codex runs also write a redacted JSONL event log for each phase
 under `agent-outputs/`. In graph mode the writer evidence check accepts any

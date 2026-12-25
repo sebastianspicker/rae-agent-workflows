@@ -14,9 +14,9 @@ alpha candidate. Interfaces may change; it is not a published release.
 - `shared/policy/operator-policy.md`
   Ships the generic public operator policy.
 - `templates/codex/config.toml`
-  Provides a sanitized Codex profile template for RAE-shaped targets.
+  A Codex project config that contains comments only.
 - `templates/claude/settings.json`
-  Provides a sanitized Claude profile template for RAE-shaped targets.
+  A Claude Code settings file that names its schema and sets nothing.
 - `src/cli.ts` and `src/profile.ts`
   Implement the Node install/uninstall CLI and manifest orchestration.
 - `src/io.ts` and `src/receipts.ts`
@@ -25,6 +25,22 @@ alpha candidate. Interfaces may change; it is not a published release.
 
 From a built RAE checkout, run `npm run rae -- profile install /canonical/target`
 or `npm run rae -- profile uninstall /canonical/target`.
+
+## What the templates do not do
+
+The two settings templates enforce nothing: they set no verification command,
+no publishing rule and no permission rule. Verification is stated in the
+operator policy. With `--force`, the install replaces an existing
+`.codex/config.toml` or `.claude/settings.json`, including any permission rules
+in it, until `uninstall` restores the original.
+
+## Changed installed files
+
+Install and uninstall refuse to start when an installed file was edited or
+is missing, and they change nothing. The message names the file and its backup.
+Save your version first. Then either put the installed content back and run the
+command again, or restore the files from `.rae-profile-backups/` by hand and
+delete `.rae-profile-install.json` and `.rae-profile-backups/`.
 
 ## Publication rule
 
@@ -81,7 +97,7 @@ If a run crashes, the next install or uninstall recovers it first:
   start time cannot be compared counts as running.
 - Recovery takes an advisory lock file, `.rae-profile-recovery.lock`, so two
   recoveries cannot overlap; a lock whose process is gone is replaced.
-- Every journaled path returns to its original bytes. A path that another
+- Every journaled path returns to its original bytes and permission bits. A path that another
   actor changed is left alone and recorded in `.rae-profile-recovery-*/`
   (`RECOVERY.json`, `before/`), and the journal is removed.
 

@@ -9,10 +9,8 @@ import {
   openSync,
   readSync,
   readFileSync,
-  realpathSync,
   renameSync,
   rmSync,
-  writeSync,
   writeFileSync,
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
@@ -23,7 +21,7 @@ import { Ajv2020 } from "ajv/dist/2020.js";
 import type { ValidateFunction } from "ajv";
 import type { GraphGraphEdge, GraphGraphNode } from "@rae/contracts";
 import { contractsRoot } from "../primitives/installation-paths.js";
-import { isContainedRelative, isWithinRoot } from "../primitives/paths.js";
+import { isContainedRelative } from "../primitives/paths.js";
 
 export const GRAPH_PROJECTOR = "rae-local-graph-v1";
 export const GRAPH_LIMITS = Object.freeze({
@@ -123,6 +121,16 @@ export interface GraphEdgeSpec extends GraphSource {
   attributes?: Record<string, unknown>;
 }
 let contractValidators: GraphContractValidators | undefined;
+const projectedVersions = new WeakMap<GraphBuilder, Set<string>>();
+
+/** Artifacts may repeat a record; the graph keeps the first copy of each version. */
+function firstProjection(graph: GraphBuilder, versionId: string): boolean {
+  const seen = projectedVersions.get(graph) ?? new Set<string>();
+  projectedVersions.set(graph, seen);
+  if (seen.has(versionId)) return false;
+  seen.add(versionId);
+  return true;
+}
 
 export function graphContractValidators(): GraphContractValidators {
   if (contractValidators) return contractValidators;
@@ -162,7 +170,8 @@ export function runGit(
       `git ${args.join(" ")} failed: ${(result.stderr || result.error?.message || "unknown error").trim()}`,
     );
   }
-  return result.stdout.trim();
+  // Leading whitespace is data: `status -z` starts an unstaged entry with a space.
+  return result.stdout.replace(/\n+$/, "");
 }
 
 export function graphRepositoryIdentity(projectRoot: string): {
@@ -287,26 +296,6 @@ export function safeRegularFile(path: string, root: string): boolean {
   }
 }
 
-/** Reads a bounded regular UTF-8 file without following its final path component. */
-export function readUtf8RegularFile(path: string, maxBytes = 16 * 1024 * 1024): string {
-  const descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-  try {
-    const details = fstatSync(descriptor);
-    if (!details.isFile()) throw new Error(`not a regular file: ${path}`);
-    if (details.size > maxBytes) throw new Error(`file exceeds ${maxBytes} bytes: ${path}`);
-    const content = Buffer.alloc(details.size);
-    let offset = 0;
-    while (offset < content.length) {
-      const count = readSync(descriptor, content, offset, content.length - offset, offset);
-      if (count === 0) break;
-      offset += count;
-    }
-    return content.subarray(0, offset).toString("utf8");
-  } finally {
-    closeSync(descriptor);
-  }
-}
-
 /** Reads only enough bytes to return a bounded UTF-8 text prefix. */
 export function readUtf8FilePrefix(path: string, maxCharacters = 2000): string {
   if (!Number.isInteger(maxCharacters) || maxCharacters < 0) {
@@ -330,31 +319,6 @@ export function readUtf8FilePrefix(path: string, maxCharacters = 2000): string {
   } finally {
     closeSync(descriptor);
   }
-}
-
-/** Writes UTF-8 data privately within an existing canonical parent directory. */
-export function writePrivateUtf8File(path: string, body: string): void {
-  const parent = realpathSync(dirname(path));
-  const destination = resolve(parent, basename(path));
-  const descriptor = openSync(
-    destination,
-    constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW,
-    0o600,
-  );
-  try {
-    writeSync(descriptor, body, 0, "utf8");
-  } finally {
-    closeSync(descriptor);
-  }
-}
-
-/** Resolves a source reference canonically and rejects paths outside the project root. */
-export function projectSourcePath(projectRoot: string, sourcePath: string): string {
-  const canonicalRoot = realpathSync(projectRoot);
-  const canonicalSource = realpathSync(resolve(canonicalRoot, sourcePath));
-  if (!isWithinRoot(canonicalRoot, canonicalSource))
-    throw new Error(`graph source escapes the project root: ${sourcePath}`);
-  return canonicalSource;
 }
 
 export function readJson(path: string): Record<string, unknown> {
@@ -444,6 +408,7 @@ export function addNode(graph: GraphBuilder, spec: GraphNodeSpec): string {
   const logicalId = `${spec.kind}:${spec.id}`;
   const base = recordBase(spec);
   const versionId = sha256(`${spec.kind}\0${logicalId}\0${base.source_digest}`);
+  if (!firstProjection(graph, versionId)) return logicalId;
   graph.nodes.push({
     record_type: "node",
     ...base,
@@ -459,6 +424,7 @@ export function addEdge(graph: GraphBuilder, spec: GraphEdgeSpec): string {
   const base = recordBase(spec);
   const logicalId = `${spec.kind}:${spec.from}->${spec.to}`;
   const versionId = sha256(`${spec.kind}\0${logicalId}\0${base.source_digest}`);
+  if (!firstProjection(graph, versionId)) return logicalId;
   graph.edges.push({
     record_type: "edge",
     ...base,

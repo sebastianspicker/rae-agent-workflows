@@ -24,7 +24,9 @@ Supported scope for coordinated handling:
 - the default branch of this repository
 - committed package runtimes under `packages/`
 - committed umbrella scripts under `scripts/`
-- committed tooling under `tools/`
+- committed tooling under `tools/` and `integrations/`
+- committed applications under `apps/`; `apps/platform/` is experimental
+- committed workflow definitions under `workflows/`
 - committed public profile lane content under `profiles/agent-environments/`
 
 Out of scope:
@@ -97,13 +99,15 @@ Do not publish:
   workspace write permission.
 - Each attempt uses `--pure`, JSON event output, a fresh session directory, and
   an inline denied-by-default permission configuration. RAE checks the merged
-  configuration before execution and rejects unknown tools, additional MCP
+  configuration before execution, refuses workspace configuration files and
+  provider, model or instruction overrides, and rejects unknown tools, additional MCP
   servers, project extensions, shell, web, external-directory, subagent,
   skill, question, and plugin access.
-- Verification runs through a RAE-owned broker that accepts opaque allowlisted
-  IDs. It executes fixed argument vectors without a shell under a nested
-  no-network sandbox and records bounded, redacted evidence independently of
-  model output.
+- Verification is offered through a RAE-owned broker that accepts opaque
+  allowlisted IDs and executes fixed argument vectors without a shell. The broker
+  starts inside the provider's Seatbelt profile, and macOS refuses its nested
+  no-network sandbox there, so a verification call currently fails and is recorded
+  as failed. It never runs without that sandbox.
 - The pinned OpenCode process can read the configured OpenCode credential store
   needed for provider authentication. RAE records only provider and source
   metadata, not credential values or store contents. The operator profile API
@@ -148,9 +152,8 @@ Do not publish:
 - Interrupt uses POSIX process groups but cannot prove termination of a child
   that deliberately creates a new session. Such runs report containment as
   uncertain and require manual inspection before reuse.
-- The built documentation site loads the exact MathJax 3.2.2 browser bundle
-  from jsDelivr. Building the documentation is local, but viewing pages that
-  use that script makes a request to that third-party CDN.
+- The built documentation site renders formulas at build time and loads no
+  script, font or style from another host.
 
 ### Experimental hosted platform
 

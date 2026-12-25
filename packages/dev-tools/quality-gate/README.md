@@ -9,8 +9,17 @@ input and writes a run-result envelope to standard output.
 Build the package before invoking its compiled entry point:
 
 ```bash
-echo '{ ... }' | node dist/index.js
+echo '{ ... }' | WORKSPACE_ROOT=/path/to/repository node dist/index.js
 ```
+
+`schema_ref` is resolved below `WORKSPACE_ROOT`, which defaults to
+`/workspace`, the mount point of the container image. A gate that was evaluated
+exits 0 even when its `status` is `fail`; read the envelope. An error envelope
+(`success: false`) exits 1.
+
+The schema must declare `$schema` or `$id` and may only use keywords and formats
+that the validator knows (formats: `date-time`, `uri`). Otherwise schema
+validation fails.
 
 ## Input
 
@@ -59,7 +68,9 @@ For `coverage-min`, supply:
 - optional `source_filter_path` and `source_filter_value`,
 - `target_paths` (one or more paths inspected for coverage IDs).
 
-Source entries without an ID count as uncovered.
+Source entries without an ID count as uncovered. An empty source array, or a
+filter that selects nothing, passes. The check fails when the source array has
+entries and none of them has the `source_filter_path` field.
 
 ## Output
 

@@ -1,257 +1,205 @@
-/** Presents the task journey using only sanitized, recorded run evidence. */
+/** Presents what is happening to the selected run now, using only recorded run data. */
 import type { OperatorRun } from "./types.js";
-import { humanize, tone } from "./format.js";
+import { humanize, isActiveRun, notRunning, phaseLabel, statusLabel, tone } from "./format.js";
 
-function element<K extends keyof HTMLElementTagNameMap>(
+type Checkpoint = NonNullable<OperatorRun["checkpoints"]>[number];
+export type NowState = "hold" | "run" | "resume" | "done" | "fail" | "ended";
+
+export function element<K extends keyof HTMLElementTagNameMap>(
   tag: K,
-  text = "",
+  content = "",
   className = "",
 ): HTMLElementTagNameMap[K] {
   const result = document.createElement(tag);
-  result.textContent = text;
+  result.textContent = content;
   if (className) result.className = className;
   return result;
 }
-function record(value: unknown): Record<string, unknown> {
+export function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {};
 }
-function text(value: unknown, fallback = "Not recorded"): string {
+export function text(value: unknown, fallback = "Not recorded"): string {
   return typeof value === "string" || typeof value === "number" ? String(value) : fallback;
 }
 function reference(value: string, label: string): HTMLElement {
   const row = element("div", "", "reference-row");
-  const copy = element("button", label);
+  const copy = element("button", label, "btn btn--sm");
   copy.type = "button";
+  // A bare "Copy" does not say what; the name keeps the visible word first.
+  if (label === "Copy") copy.setAttribute("aria-label", "Copy run directory");
   copy.dataset.copyReference = value;
   row.append(element("code", value), copy);
   return row;
 }
+export function pendingCheckpoint(run: OperatorRun | null | undefined): Checkpoint | undefined {
+  return run?.checkpoints?.find((item) => item.status === "pending");
+}
 export function taskCompleted(run: OperatorRun): boolean {
   return run.status === "completed" && !run.controls?.resume && !run.runtime_active;
 }
-function evidenceRows(run: OperatorRun): Array<[string, string]> {
-  const instances = record(run.workflow).instances;
-  if (Array.isArray(instances) && instances.length) {
-    return instances.map((value) => {
-      const instance = record(value);
-      return [text(instance.node_id ?? instance.instance_id), humanize(text(instance.status))];
-    });
-  }
-  if (run.workflow) {
-    return (run.gates ?? [])
-      .filter((gate) => gate.artifact_ref)
-      .map((gate) => [
-        gate.artifact_ref ?? "Not recorded",
-        gate.status ? `Gate ${humanize(gate.status).toLowerCase()}` : "Gate not recorded",
-      ]);
-  }
-  return (run.gates ?? []).map((gate) => [
-    gate.phase ?? gate.gate_id ?? "Unnamed gate",
-    humanize(gate.status ?? "Not recorded"),
-  ]);
-}
-function evidenceTable(run: OperatorRun): HTMLElement {
-  const rows = evidenceRows(run);
-  if (!rows.length)
-    return element("p", "No workflow outcomes or gate records have been projected yet.", "note");
-  const table = element("table", "", "record-table");
-  const head = element("thead");
-  const header = element("tr");
-  for (const title of ["Reference", "Recorded state"]) {
-    const cell = element("th", title);
-    cell.scope = "col";
-    header.append(cell);
-  }
-  head.append(header);
-  const body = element("tbody");
-  for (const [name, status] of rows) {
-    const row = element("tr");
-    row.append(element("td", name), element("td", status));
-    body.append(row);
-  }
-  table.append(head, body);
-  return table;
-}
-function checkpointRecord(run: OperatorRun): HTMLElement {
-  const region = element("section", "", "checkpoint-record");
-  region.append(element("h4", "Checkpoint record"));
-  const decisions = (run.checkpoints ?? []).filter((item) => item.status !== "pending");
-  if (!decisions.length) region.append(element("p", "No checkpoint decision has been recorded."));
-  for (const checkpoint of decisions) {
-    const decision = record(checkpoint.decision);
-    const purpose =
-      checkpoint.purpose === "ship" ? "Before release" : text(checkpoint.phase, "Checkpoint");
-    const actor = text(decision.actor ?? checkpoint.actor, "actor unavailable");
-    region.append(
-      element("p", `${purpose} · ${humanize(checkpoint.status ?? "unknown")} · ${actor}`),
-    );
-  }
-  return region;
-}
-type JourneyState = "done" | "current" | "hold" | "halted" | "skipped" | "todo";
-
-const JOURNEY: Array<{ label: string; notes: Partial<Record<JourneyState, string>> }> = [
-  { label: "Task", notes: { done: "written" } },
-  {
-    label: "Checkpoint",
-    notes: {
-      done: "decided",
-      hold: "your decision",
-      skipped: "none recorded",
-      todo: "not reached",
-    },
-  },
-  { label: "Execution", notes: { done: "recorded", current: "in progress", todo: "not started" } },
-  { label: "Hand-off", notes: { current: "review locally", todo: "after completion" } },
-];
-
-function journeyState(
-  run: OperatorRun,
-  index: number,
-  active: number,
-  done: boolean,
-  pending: boolean,
-): JourneyState {
-  if (done) return "done";
-  if (index < active) return "skipped";
-  if (index !== active) return "todo";
-  if (pending && index === 1) return "hold";
-  // A stopped or interrupted run that can resume is paused, not failed.
-  if (run.controls?.resume) return "current";
-  return index === 2 && !run.runtime_active && ["error", "muted"].includes(tone(run.status))
-    ? "halted"
-    : "current";
+function deniedCheckpoint(run: OperatorRun): Checkpoint | undefined {
+  return run.checkpoints?.find((item) => ["rejected", "escalated"].includes(item.status ?? ""));
 }
 
-function journeyNote(run: OperatorRun, index: number, stepState: JourneyState): string {
-  if (stepState === "halted") return humanize(run.status ?? "stopped").toLowerCase();
-  if (index === 2 && stepState === "current" && run.controls?.resume) return "ready to resume";
-  return JOURNEY[index]?.notes[stepState] ?? "";
+export function nowState(run: OperatorRun): NowState {
+  if (pendingCheckpoint(run) || run.needs_human_decision === true) return "hold";
+  if (taskCompleted(run)) return "done";
+  if (deniedCheckpoint(run)) return "ended";
+  if (run.status === "unreadable") return "fail";
+  if (tone(run.status) === "error" && run.status !== "interrupted") return "fail";
+  if (run.controls?.resume) return "resume";
+  if (notRunning(run)) return "ended";
+  if (isActiveRun(run)) return "run";
+  return tone(run.status) === "error" || run.status === "interrupted" ? "fail" : "ended";
 }
 
-/** Draws the run journey as the mark's stepped trace; state comes only from recorded run data. */
-function journey(run: OperatorRun): void {
-  const steps = document.getElementById("task-steps");
-  if (!steps) return;
-  const pending = Boolean(run.checkpoints?.some((item) => item.status === "pending"));
-  const completed = taskCompleted(run);
-  const active = completed ? 3 : pending ? 1 : 2;
-  const reviewed = run.checkpoints?.some((item) =>
-    ["approved", "approve"].includes(item.status ?? ""),
+/** One sentence on the recorded gates, naming those without a pass. */
+export function gateSummary(run: OperatorRun): string {
+  if (run.gates === null) return "Gates cannot be read during a write phase.";
+  const gates = run.gates ?? [];
+  if (!gates.length) return "No gate has been recorded yet.";
+  const open = gates.filter((gate) => tone(gate.status) !== "pass");
+  const passed = `${gates.length - open.length} of ${gates.length} gates passed.`;
+  if (!open.length) return passed;
+  const names = open.map(
+    (gate) =>
+      `${phaseLabel(gate.phase ?? gate.gate_id)} is ${humanize(gate.status ?? "not recorded").toLowerCase()}`,
   );
-  steps.replaceChildren(
-    ...JOURNEY.map(({ label }, index) => {
-      const step = element("li");
-      const done =
-        index === 0 || (index === 1 && reviewed && !pending) || (index === 2 && completed);
-      const stepState = journeyState(run, index, active, Boolean(done), pending);
-      const note = journeyNote(run, index, stepState);
-      const mark = element("span", "", "trace__mark");
-      mark.setAttribute("aria-hidden", "true");
-      step.dataset.state = stepState;
-      step.append(mark, element("span", label, "trace__label"));
-      if (note) step.append(element("span", note, "trace__note"));
-      if (index === active) step.setAttribute("aria-current", "step");
-      return step;
-    }),
-  );
+  return `${passed} ${names.join(", ")}.`;
 }
-function evidenceCopy(
-  run: OperatorRun,
-  pending: NonNullable<OperatorRun["checkpoints"]>[number] | undefined,
-): [string, string] {
-  if (taskCompleted(run)) return ["Run completed.", "Implementation awaits human release review."];
-  if (pending)
+
+function nowCopy(run: OperatorRun, state: NowState): [string, string] {
+  const phase = phaseLabel(run.current_phase);
+  const status = statusLabel(run);
+  // Graph-native and guarded runs may record no phase at all.
+  const inPhase = phase ? ` in ${phase}` : "";
+  const of = phase ? ` ${phase}` : "";
+  if (state === "done") return ["Completed. Review it in your own tools", gateSummary(run)];
+  if (state === "ended") {
+    const denied = deniedCheckpoint(run);
+    return denied
+      ? [`${humanize(denied.status)}: this run has ended`, "The console cannot resume it."]
+      : [
+          status,
+          notRunning(run) ? "Its process has ended without a result." : "This run is not active.",
+        ];
+  }
+  if (state === "resume") {
+    // The engine sets an approved run to running; any other status came after the approval.
+    const approved =
+      run.status === "running" && run.checkpoints?.some((item) => item.status === "approved");
     return [
-      pending.purpose === "ship" ? "Review before release" : "Review before code changes",
-      "Review the saved evidence locally, then record your decision.",
+      approved ? "Approved. Resume when you are ready" : `${status}${inPhase}`,
+      "The run continues only after you resume it.",
     ];
-  if (run.controls?.resume)
+  }
+  if (run.status === "unreadable")
+    return ["This run cannot be read", "Check its run directory on this machine."];
+  if (state === "fail")
     return [
-      "Ready to resume.",
-      "Resume is a separate action. Review the checkpoint record and current run state first.",
+      `${status}${inPhase}`,
+      `${run.blocked_reason ? `Reason: ${run.blocked_reason.replace(/[.\s]+$/, "")}.` : "The event log below shows the last recorded result."}${run.controls?.resume ? " You can resume the run after you have looked at it." : ""}`,
     ];
-  return ["Execution evidence", "Recorded run state updates as the workflow progresses."];
+  if (run.status === "stop-requested")
+    return [
+      "Stopping at the next safe boundary",
+      phase ? `${phase} finishes first.` : "The current step finishes first.",
+    ];
+  if (run.status === "waiting")
+    return [`Waiting${inPhase}`, "The workflow waits for a signal or a timer, not for you."];
+  if (run.status === "phase-active")
+    return [`Writing${inPhase}`, "Details and events return when the write phase ends."];
+  return [`Running${of}`, gateSummary(run)];
 }
-export function evidenceTone(run: OperatorRun, pending: boolean): string {
-  if (pending || run.needs_human_decision === true || run.controls?.resume) return "pending";
-  if (run.status === "completed") return "proof";
-  if (["running", "waiting", "stop-requested"].includes(run.status ?? "")) return "active";
-  if (["failed", "blocked", "interrupted"].includes(run.status ?? "")) return "error";
-  return "muted";
-}
-function renderEvidence(run: OperatorRun): void {
-  const target = document.getElementById("task-evidence");
-  if (!target) return;
-  const pending = run.checkpoints?.find((item) => item.status === "pending");
-  const [title, copy] = evidenceCopy(run, pending);
-  const status = element(
-    "p",
-    pending ? "waiting for decision" : humanize(run.status ?? "Unknown"),
-    "record-status",
-  );
-  status.dataset.tone = evidenceTone(run, Boolean(pending));
-  target.replaceChildren(
-    element("h3", title),
-    status,
-    element("p", copy),
-    evidenceTable(run),
-    reference(`.pipeline/runs/${run.id}/`, "Copy"),
-    element(
-      "p",
-      "References only; open artifact contents locally. A recorded gate state is not a pass verdict.",
-      "note",
-    ),
-  );
-  if (!pending) target.append(checkpointRecord(run));
-  const label = document.getElementById("task-evidence-label");
-  if (label) label.textContent = taskCompleted(run) ? "Result" : "Evidence";
-}
-function handoffItem(title: string, content: Node[]): HTMLElement {
-  const item = element("li");
-  item.append(element("h3", title), ...content);
-  return item;
-}
+
 function renderHandoff(run: OperatorRun): void {
   const target = document.getElementById("completion-handoff");
   if (!target) return;
   target.hidden = !taskCompleted(run);
   if (target.hidden) return;
+  const step = (title: string, content: Node): HTMLElement => {
+    const item = element("li");
+    item.append(element("strong", title), content);
+    return item;
+  };
   const list = element("ol", "", "handoff-list");
   list.append(
-    handoffItem("Locate the workspace", [
-      run.branch
-        ? reference(run.branch, "Copy branch")
-        : element("p", "Branch reference not recorded."),
-      element("p", run.workspace_label ?? "Workspace label unavailable."),
-    ]),
-  );
-  list.append(
-    handoffItem("Inspect the local report", [
+    step(
+      "Read the report",
       reference(`.pipeline/runs/${run.id}/run-report.md`, "Copy report reference"),
-      element("p", "Reference is relative to the run worktree. Inspect report contents locally."),
-    ]),
+    ),
+    step(
+      "Review the diff on the branch",
+      run.branch ? reference(run.branch, "Copy branch") : element("p", "No branch recorded."),
+    ),
   );
-  list.append(
-    handoffItem("Review the worktree diff", [
-      element("p", "Use your editor and Git to review the actual changes."),
-      element("p", "Completion applies to this workflow run. Human release review remains."),
-    ]),
-  );
-  const back = element("button", "Return to all runs", "btn btn--wide return-runs");
-  back.type = "button";
-  back.dataset.allRuns = "";
-  target.replaceChildren(list, back);
+  target.replaceChildren(list);
 }
+
+function renderNow(run: OperatorRun): void {
+  const state = nowState(run);
+  const now = document.getElementById("now");
+  if (now) now.dataset.state = state;
+  if (state !== "hold") {
+    const [title, copy] = nowCopy(run, state);
+    const heading = document.getElementById("now-title");
+    if (heading) heading.textContent = title;
+    const line = document.getElementById("checkpoint-empty-copy");
+    if (line) line.textContent = copy;
+  } else {
+    const line = document.getElementById("checkpoint-gates");
+    if (line) line.textContent = gateSummary(run);
+  }
+  renderHandoff(run);
+}
+
+function pendingDetailCopy(
+  run: OperatorRun,
+  loading: boolean,
+  error: string | null,
+): [string, string] {
+  if (run.status === "unreadable")
+    return ["This run cannot be read", "Check its run directory on this machine."];
+  if (loading) return ["Loading run details…", ""];
+  return ["Run details unavailable", error ?? ""];
+}
+
+/** Fills the block above the controls from the summary row alone. */
+export function renderPendingDetail(
+  run: OperatorRun,
+  loading: boolean,
+  error: string | null,
+): void {
+  resetTaskView();
+  const [title, copy] = pendingDetailCopy(run, loading, error);
+  const heading = document.getElementById("now-title");
+  if (heading) heading.textContent = title;
+  const line = document.getElementById("checkpoint-empty-copy");
+  if (line) line.textContent = copy;
+  const now = document.getElementById("now");
+  if (now) now.dataset.state = loading ? "run" : "fail";
+  const handoff = document.getElementById("completion-handoff");
+  if (handoff) handoff.hidden = true;
+  document.getElementById("phase-list")?.replaceChildren();
+}
+
 let lastTaskView = "";
 
-export function renderTaskView(run: OperatorRun): void {
+/** Draws the block again after something else wrote over it. */
+export function resetTaskView(): void {
+  lastTaskView = "";
+}
+
+/** Returns true when recorded data changed and the history below must be drawn again. */
+export function renderTaskView(run: OperatorRun): boolean {
   const signature = JSON.stringify([
     run.id,
     run.project_id,
     run.status,
+    run.current_phase,
+    run.blocked_reason,
     run.runtime_active,
     run.controls,
     run.workflow,
@@ -261,50 +209,14 @@ export function renderTaskView(run: OperatorRun): void {
     run.workspace_mode,
     run.workspace_label,
   ]);
-  if (signature === lastTaskView) return;
+  if (signature === lastTaskView) return false;
   lastTaskView = signature;
-  journey(run);
-  renderEvidence(run);
-  renderHandoff(run);
+  renderNow(run);
   const workflow = record(run.workflow);
-  const identity = [
-    text(workflow.workflow_id, "Workflow not recorded"),
-    workflow.revision === undefined ? null : `revision ${text(workflow.revision)}`,
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  const revision = workflow.revision === undefined ? "" : `, revision ${text(workflow.revision)}`;
   const workflowLine = document.getElementById("run-workflow");
-  if (workflowLine) workflowLine.textContent = identity;
-  const heading = document.getElementById("checkpoint-heading");
-  if (heading) heading.textContent = taskCompleted(run) ? "Continue locally" : "Decision";
-}
-
-/** Displays the actual recorded outcome and rationale after the decision form closes. */
-export function renderSavedDecision(run: OperatorRun | null): void {
-  const target = document.getElementById("saved-decision");
-  if (!target) return;
-  const checkpoint = run?.checkpoints?.filter((item) => item.status !== "pending").at(-1);
-  target.hidden = !checkpoint;
-  if (!checkpoint) return;
-  const decision = record(checkpoint.decision);
-  const fields = [
-    ["Outcome", humanize(checkpoint.status)],
-    ["Actor", text(decision.actor)],
-    ["Rationale", text(decision.rationale)],
-  ];
-  target.replaceChildren(
-    ...fields.map(([label, value]) => {
-      const row = element("div");
-      row.append(element("dt", label), element("dd", value));
-      return row;
-    }),
-  );
-  const heading = document.querySelector("#checkpoint-empty h3");
-  if (heading) heading.textContent = "Saved decision";
-  const copy = document.getElementById("checkpoint-empty-copy");
-  if (copy)
-    copy.textContent =
-      checkpoint.status === "approved"
-        ? "Approval is recorded. Resume remains a separate action."
-        : "This checkpoint decision is terminal; the operator cannot resume it.";
+  if (workflowLine) workflowLine.textContent = `${text(workflow.workflow_id)}${revision}`;
+  const files = document.getElementById("run-files");
+  files?.replaceChildren(reference(`.pipeline/runs/${run.id}/`, "Copy"));
+  return true;
 }

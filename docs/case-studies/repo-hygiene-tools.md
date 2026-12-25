@@ -15,10 +15,11 @@ and separately testable.
 
 - `tools/repo-hygiene/coauthor-trailer-cleaner/`
 
-The included coauthor trailer cleaner `3.0.0` defaults to `--no-push`. It
+The included coauthor trailer cleaner `3.0.0` defaults to `--no-push`; a config
+file with `defaults.noPush: false` also enables pushing. It
 rewrites a private ref pinned to a captured OID, retains recovery data under
 concurrent changes, and uses compare-and-swap checks with atomic cleanup. The
-local recovery branch is kept after success unless `--delete-recovery-branch`
+local recovery ref is kept after success unless `--delete-recovery-branch`
 is passed.
 
 ## Why this case matters

@@ -19,6 +19,17 @@ interface DirectorySnapshot extends Identity {
 function sameIdentity(left: Identity, right: Identity): boolean {
   return left.dev === right.dev && left.ino === right.ino;
 }
+function ownerOnly(stat: fs.Stats): boolean {
+  return stat.uid === process.getuid?.() && (stat.mode & 0o077) === 0;
+}
+/** Operator-facing check of an existing `.pipeline`, which a local run may have created as 0755. */
+export function hostedRuntimeProblem(projectRoot: string): string | null {
+  const directory = path.join(projectRoot, ".pipeline");
+  // nosemgrep -- fixed name under the operator-configured project root
+  const stat = fs.lstatSync(directory, { throwIfNoEntry: false });
+  if (!stat || (stat.isDirectory() && ownerOnly(stat))) return null;
+  return `${directory} must be an owner-only directory (mode 0700) owned by the worker user`;
+}
 function inspectDescriptor(
   fd: number,
   directory: string,
@@ -27,8 +38,8 @@ function inspectDescriptor(
   const stat = fs.fstatSync(fd);
   if (!stat.isDirectory())
     throw new Error(`hosted runtime path must be a non-symlink directory: ${directory}`);
-  if (requirePrivate && (stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0)) {
-    throw new Error(`hosted runtime directory must be owner-only: ${directory}`);
+  if (requirePrivate && !ownerOnly(stat)) {
+    throw new Error(`hosted runtime directory must be owner-only (mode 0700): ${directory}`);
   }
   return { directory, dev: stat.dev, ino: stat.ino, requirePrivate };
 }
@@ -74,12 +85,14 @@ export function prepareHostedAttempt(
       try {
         fd = openDirectoryAt(fd, segment, true);
       } catch (error) {
-        throw new Error(`hosted runtime path must be a non-symlink directory: ${current}`, {
+        // Relative: the message reaches run readers, and absolute paths are scrubbed from it.
+        const relative = path.relative(root, current);
+        throw new Error(`hosted runtime path must be a non-symlink directory: ${relative}`, {
           cause: error,
         });
       }
       descriptors.push(fd);
-      directories.push(inspectDescriptor(fd, current, true));
+      directories.push(inspectDescriptor(fd, path.relative(root, current), true));
     }
     let schemaFd: number;
     try {

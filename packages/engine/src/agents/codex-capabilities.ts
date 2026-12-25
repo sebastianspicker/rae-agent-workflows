@@ -187,8 +187,6 @@ export function codexCapabilityOverrides(capabilitySet?: CapabilitySet | null): 
     "shell_environment_policy.ignore_default_excludes=false",
     "-c",
     "sandbox_workspace_write.writable_roots=[]",
-    "-c",
-    "sandbox_workspace_write.additional_write_roots=[]",
   ];
   for (const credentialName of [...capabilitySet.credential_env_vars].sort()) {
     args.push("-c", `shell_environment_policy.filters.${credentialName}="exclude"`);

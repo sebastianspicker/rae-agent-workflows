@@ -51,6 +51,29 @@ export function assertTrialWorkspace(
     throw new Error("run evidence does not match the trial repository and task");
 }
 
+/** Lists the committed files of a repository; throws for anything an evidence archive cannot hold. */
+export function archivableBaseline(
+  repository: string,
+): { mode: string; oid: string; path: string }[] {
+  let bytes = 0;
+  const tree = repositoryGit(repository, ["ls-tree", "-r", "-l", "-z", "--full-tree", "HEAD"])
+    .toString("utf8")
+    .split("\0")
+    .filter(Boolean)
+    .map((entry) => {
+      const match = /^(100644|100755) blob ([a-f0-9]+) +(\d+)\t([\s\S]+)$/.exec(entry);
+      if (!match)
+        throw new Error(
+          `baseline contains unsupported entries (symlink or submodule): ${entry.slice(entry.indexOf("\t") + 1)}`,
+        );
+      bytes += Number(match[3]);
+      return { mode: match[1], oid: match[2], path: match[4] };
+    });
+  if (tree.length > MAX_FILES || bytes > MAX_BYTES)
+    throw new Error("baseline exceeds archive limits");
+  return tree;
+}
+
 /** A manifest is written last; partial archives can never authorize cleanup. */
 export function retainTrialEvidence(
   output: string,
@@ -96,15 +119,7 @@ export function retainTrialEvidence(
     throw new Error("run evidence directory is redirected");
   copy(runDir, "run");
   // Read blobs directly: git archive may omit or rewrite files through export attributes.
-  const tree = repositoryGit(workspace, ["ls-tree", "-r", "-z", "--full-tree", "HEAD"])
-    .toString("utf8")
-    .split("\0")
-    .filter(Boolean)
-    .map((entry) => {
-      const match = /^(100644|100755) blob ([a-f0-9]+)\t([\s\S]+)$/.exec(entry);
-      if (!match) throw new Error("baseline contains unsupported entries; workspace retained");
-      return { mode: match[1], oid: match[2], path: match[3] };
-    });
+  const tree = archivableBaseline(workspace);
   if (files.length + tree.length > MAX_FILES)
     throw new Error("baseline exceeds archive limits; workspace retained");
   const blobs = repositoryGit(

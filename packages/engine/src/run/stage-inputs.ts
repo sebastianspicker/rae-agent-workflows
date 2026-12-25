@@ -317,10 +317,12 @@ export function stageProfileFromTask({
   return mergeStageProfile(base, cfg);
 }
 
+/** Gates and artifacts in the state belong to one run; another run id must not inherit them. */
 export function ensureStateForRun(state: PipelineState, runId: string): void {
-  if (state.run_id !== runId) {
-    state.run_id = runId;
+  if (state.run_id && state.run_id !== runId) {
+    throw badInput(`pipeline state belongs to run ${state.run_id}, not to run ${runId}`);
   }
+  state.run_id = runId;
 }
 
 export function phaseTokenForContextBudget(phase: string): string {

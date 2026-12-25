@@ -23,6 +23,9 @@ export interface SuperviseOptions {
   rawLimit?: number;
   reportLimit?: number;
   signal?: AbortSignal;
+  /** Called with the provider's process group id once it is running. */
+  onSpawn?: (pid: number) => void;
+  onStderr?: (chunk: Buffer) => void;
 }
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 function groupExists(pid: number): boolean {
@@ -146,6 +149,15 @@ async function runChild(options: SuperviseOptions, parent: number, fd: number): 
   });
   child.stdout?.on("data", capture.consume);
   child.stderr?.on("data", capture.consume);
+  const stderr = (chunk: Buffer): void => options.onStderr?.(chunk);
+  child.stderr?.on("data", stderr);
+  try {
+    if (child.pid !== undefined) options.onSpawn?.(child.pid);
+  } catch (error) {
+    // A provider that cannot be recorded must not keep running.
+    capture.error = error;
+    group.stop();
+  }
   child.stdin?.end(options.input);
   let timedOut = false;
   const abort = (): void => group.stop();
@@ -184,6 +196,7 @@ async function runChild(options: SuperviseOptions, parent: number, fd: number): 
     if (group.cleanup) await group.cleanup;
     child.stdout?.off("data", capture.consume);
     child.stderr?.off("data", capture.consume);
+    child.stderr?.off("data", stderr);
     if (!group.closed) {
       child.stdin?.destroy();
       child.stdout?.destroy();

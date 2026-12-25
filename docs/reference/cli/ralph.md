@@ -28,7 +28,8 @@ npm run rae -- ralph --status --status-format json
 `audit` and `linting` are read-only. `fixing` uses an external workspace,
 immutable baseline, private transaction journal, quarantine, and no-clobber
 promotion. macOS and Linux provide the required promotion primitive;
-unsupported platforms fail closed.
+unsupported platforms fail closed. A run recovers a pending transaction before
+it reads `prd.json`; `--doctor` and `--discard-transaction` work without one.
 
 The umbrella CLI targets the Git top level of the calling directory. When
 Ralph runs against another repository, it reads `prd.json` and

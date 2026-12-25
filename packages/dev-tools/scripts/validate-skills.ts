@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /** Validate generated AgentSkills names, frontmatter and bounded content contracts. */
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createAjvInstance } from "@rae/dev-tools-shared";
@@ -204,7 +204,9 @@ export function validateRoots(roots: readonly string[]): number {
   console.log(`OK: validated ${count} skill(s) across ${roots.length} root(s)`);
   return 0;
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// A symlinked entry point must still run, and import.meta.url names the real file.
+const entry = process.argv[1];
+if (entry && existsSync(entry) && import.meta.url === pathToFileURL(realpathSync(entry)).href) {
   try {
     const roots = parseRoots(process.argv.slice(2));
     if (!roots.length) throw new Error("No skill roots resolved from arguments.");

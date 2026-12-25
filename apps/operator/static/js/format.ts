@@ -30,7 +30,18 @@ export function tone(status: unknown): string {
   const value = String(status ?? "").toLowerCase();
   if (["pass", "passed", "completed", "success", "approved"].includes(value)) return "pass";
   if (["fail", "failed", "error", "blocked", "rejected"].includes(value)) return "error";
-  if (["running", "active", "in_progress", "pending", "awaiting"].includes(value)) return "active";
+  if (
+    [
+      "running",
+      "active",
+      "in_progress",
+      "pending",
+      "awaiting",
+      "phase-active",
+      "stop-requested",
+    ].includes(value)
+  )
+    return "active";
   return "muted";
 }
 
@@ -42,11 +53,33 @@ export function needsDecision(run: OperatorRun | null | undefined): boolean {
   );
 }
 
+/** A run still recorded as running although its process is gone. */
+export function notRunning(run: OperatorRun): boolean {
+  return run.runtime_active === false && ["running", "stop-requested"].includes(run.status ?? "");
+}
+
+/** A run that may still change the repository or its registry. */
+export function isActiveRun(run: OperatorRun): boolean {
+  if (notRunning(run)) return false;
+  return (
+    Boolean(run.runtime_active) ||
+    ["running", "waiting", "phase-active", "stop-requested"].includes(run.status ?? "")
+  );
+}
+
+export function statusLabel(run: OperatorRun): string {
+  if (notRunning(run)) return "Not running";
+  if (run.status === "phase-active") return "Writing";
+  return humanize(run.status || "unknown");
+}
+
 /** Catalogue filter tone: a human hold is "decision"; "blocked" is reserved for failures. */
 export function runTone(run: OperatorRun | null | undefined): string {
   if (needsDecision(run)) return "decision";
   // A graph wait with no checkpoint is live workflow state, not a human hold.
   if (run?.status === "waiting") return "active";
+  if (run && notRunning(run)) return "muted";
+  if (run?.status === "unreadable") return "blocked";
   const statusTone = tone(run?.status);
   if (statusTone === "pass") return "proof";
   if (statusTone === "active") return "active";
@@ -128,10 +161,10 @@ export function relativeTime(value: string | null | undefined): string {
   const date = new Date(value);
   if (Number.isNaN(date.valueOf())) return "—";
   const delta = Date.now() - date.valueOf();
-  if (delta < 60_000) return "Now";
-  if (delta < 3_600_000) return `${Math.floor(delta / 60_000)}m`;
-  if (delta < 86_400_000) return `${Math.floor(delta / 3_600_000)}h`;
-  if (delta < 172_800_000) return "Yesterday";
+  if (delta < 60_000) return "now";
+  if (delta < 3_600_000) return `${Math.floor(delta / 60_000)}m ago`;
+  if (delta < 86_400_000) return `${Math.floor(delta / 3_600_000)}h ago`;
+  if (delta < 172_800_000) return "yesterday";
   return date.toLocaleDateString([], { month: "short", day: "numeric" });
 }
 

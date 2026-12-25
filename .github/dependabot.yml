@@ -22,6 +22,10 @@ updates:
         patterns:
           - "@aws-sdk/*"
   - package-ecosystem: docker
+    directory: /apps/platform
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
     directory: /packages/dev-tools/multi-model-review/sandbox
     schedule:
       interval: weekly

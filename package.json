@@ -32,6 +32,7 @@
     "format:check": "biome format .",
     "check:adapters": "node integrations/agent-adapters/dist/generate-adapters.js --check",
     "check:architecture": "node scripts/dist/architecture-check.js",
+    "check:brand": "node scripts/dist/brand-assets.js --check",
     "check:docs": "node scripts/dist/docs-check.js",
     "test:engine": "npm run test --workspace @rae/engine",
     "test:operator": "npm run test --workspace @rae/operator",
@@ -60,7 +61,10 @@
     "fast-uri": "3.1.9",
     "@xmldom/xmldom": "0.9.12",
     "vitepress@1.6.4": {
-      "vite": "6.4.5"
+      "vite": "6.4.6"
+    },
+    "cmake-js@8.0.0": {
+      "tar": "8.2.1"
     }
   }
 }

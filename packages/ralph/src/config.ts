@@ -9,6 +9,9 @@ import { MODES, type CliOptions, type Mode, type RuntimePaths } from "./types.js
 
 export const VERSION = "0.4.0";
 
+/** Longest timer Node can hold, in seconds; a longer one would fire at once. */
+const MAX_TIMEOUT_SECONDS = 2_147_483;
+
 export const USAGE = `Usage: ralph [N] [OPTIONS]
 
 Process up to N stories for the active mode using Codex CLI.
@@ -21,7 +24,7 @@ Options:
   --search | --no-search     Enable or disable Codex web search
   --model <model>            Override model id
   --reasoning-effort <lvl>   low|medium|high
-  --timeout-seconds <secs>   Positive per-story timeout
+  --timeout-seconds <secs>   Per-attempt timeout, 1 to 2147483
   --model-preflight | --no-model-preflight
   --security-preflight | --no-security-preflight
   --auto-archive | --no-auto-archive
@@ -47,11 +50,17 @@ Options:
                              retaining its evidence; refused once promotion started
   --force                    With --discard-transaction: retire a promoting transaction or a
                              pointer whose journal is missing, without restoring live files
-  -q, --quiet | -v, --verbose
-  --no-color                 Disable color
+  -q, --quiet                Hide progress messages
+  -v, --verbose, --no-color  Accepted for compatibility; no effect
   --version                  Print version
   -h, --help                 Show help
 `;
+
+function setAction(options: CliOptions, action: CliOptions["action"]): void {
+  if (options.action !== "run" && options.action !== action)
+    throw new RalphError(`Only one action is allowed: --${options.action} and --${action}`);
+  options.action = action;
+}
 
 function mode(value: string): Mode {
   if (!MODES.includes(value as Mode))
@@ -78,7 +87,7 @@ function environmentOptions(): CliOptions {
           "RALPH_REASONING_EFFORT",
         )
       : undefined,
-    timeoutSeconds: uintEnv("RALPH_TIMEOUT_SECONDS", 900, 1),
+    timeoutSeconds: uintEnv("RALPH_TIMEOUT_SECONDS", 900, 1, MAX_TIMEOUT_SECONDS),
     maxAttempts: uintEnv("RALPH_MAX_ATTEMPTS_PER_STORY", 1, 1),
     skipAfterFailures: uintEnv("RALPH_SKIP_AFTER_FAILURES", 0),
     captureToolOutput: boolEnv("RALPH_CAPTURE_TOOL_OUTPUT", false),
@@ -184,27 +193,27 @@ const VALUE_FLAGS = new Map<string, ValueHandler>([
   [
     "--timeout-seconds",
     ({ options }, value) => {
-      options.timeoutSeconds = positive(value, "--timeout-seconds");
+      options.timeoutSeconds = positive(value, "--timeout-seconds", MAX_TIMEOUT_SECONDS);
     },
   ],
   [
     "--import-state",
     ({ options }, value) => {
-      options.action = "import-state";
+      setAction(options, "import-state");
       options.actionValue = value;
     },
   ],
   [
     "--discard-transaction",
     ({ options }, value) => {
-      options.action = "discard-transaction";
+      setAction(options, "discard-transaction");
       options.actionValue = value;
     },
   ],
   [
     "--reset-story",
     ({ options }, value) => {
-      options.action = "reset-story";
+      setAction(options, "reset-story");
       options.actionValue = value;
     },
   ],
@@ -240,7 +249,7 @@ function applyFlag(options: CliOptions, argument: string): boolean {
   }
   const action = ACTION_FLAGS.get(argument);
   if (action) {
-    options.action = action;
+    setAction(options, action);
     return true;
   }
   switch (argument) {
@@ -265,17 +274,17 @@ function applyFlag(options: CliOptions, argument: string): boolean {
       return false;
   }
 }
+function applyValue(state: ParseState, flag: string, value: string): void {
+  // A following option is a forgotten value, and taking it could start a real run.
+  if (value.startsWith("--")) throw new RalphError(`${flag} requires a value`);
+  VALUE_FLAGS.get(flag)?.(state, value);
+}
 function applyInlineValue(state: ParseState, argument: string): boolean {
   const separator = argument.indexOf("=");
   if (separator < 0) return false;
   const flag = argument.slice(0, separator);
-  if (
-    !["--status-format", "--list-stories-format", "--reset-story", "--import-state"].includes(flag)
-  )
-    return false;
-  const handler = VALUE_FLAGS.get(flag);
-  if (!handler) return false;
-  handler(state, argument.slice(separator + 1));
+  if (!VALUE_FLAGS.has(flag)) return false;
+  applyValue(state, flag, argument.slice(separator + 1));
   return true;
 }
 function applyStoryCount(options: CliOptions, argument: string): void {
@@ -294,11 +303,10 @@ export function parseArgs(argv: string[]): CliOptions {
   for (let index = 0; index < argv.length; index++) {
     const argument = argv[index] ?? "";
     if (applyFlag(state.options, argument)) continue;
-    const handler = VALUE_FLAGS.get(argument);
-    if (handler) {
+    if (VALUE_FLAGS.has(argument)) {
       const value = argv[++index];
       if (value === undefined) throw new RalphError(`${argument} requires a value`);
-      handler(state, value);
+      applyValue(state, argument, value);
     } else if (!applyInlineValue(state, argument)) applyStoryCount(state.options, argument);
   }
   if (state.options.outputFormat === "json") {
@@ -308,9 +316,9 @@ export function parseArgs(argv: string[]): CliOptions {
   return state.options;
 }
 
-function positive(value: string, label: string): number {
-  if (!/^\d+$/.test(value) || Number(value) < 1 || !Number.isSafeInteger(Number(value)))
-    throw new RalphError(`${label} must be a positive integer`);
+function positive(value: string, label: string, maximum: number): number {
+  if (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > maximum)
+    throw new RalphError(`${label} must be a positive integer of at most ${maximum}`);
   return Number(value);
 }
 
@@ -318,8 +326,20 @@ function packageRootFromModule(): string {
   return resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 }
 
-function hasBundle(directory: string): boolean {
-  return existsSync(join(directory, "prd.json")) && existsSync(join(directory, "INSTRUCTIONS.md"));
+/**
+ * A directory with INSTRUCTIONS.md and prd.json. A missing prd.json is accepted where Ralph has
+ * run before, because an interrupted promotion can remove it and recovery must still find the
+ * repository.
+ */
+function hasBundle(directory: string, stateDir: string): boolean {
+  if (!existsSync(join(directory, "INSTRUCTIONS.md"))) return false;
+  if (existsSync(join(directory, "prd.json"))) return true;
+  const state = resolve(directory, stateDir);
+  return state !== directory && isWithin(directory, state) && existsSync(state);
+}
+
+function hasCwdBundle(): boolean {
+  return hasBundle(process.cwd(), process.env.RALPH_STATE_DIR || join(".runtime", "ralph"));
 }
 
 function samePath(left: string, right: string): boolean {
@@ -344,7 +364,7 @@ function bundleRoot(packageRoot: string, repoRoot: string, cwdBundle: boolean): 
   const cwd = realpathSync.native(process.cwd());
   if (cwdBundle) return cwd;
   if (isWithin(repoRoot, realpathSync.native(packageRoot))) return packageRoot;
-  if (hasBundle(cwd) && isWithin(repoRoot, cwd)) return cwd;
+  if (hasCwdBundle() && isWithin(repoRoot, cwd)) return cwd;
   throw new RalphError(
     `Ralph is installed outside the target repository (${repoRoot}); run it from a directory inside that repository that holds prd.json and INSTRUCTIONS.md`,
   );
@@ -375,10 +395,10 @@ export function resolvePaths(readonly: boolean): RuntimePaths {
   } else if (
     basename(packageRoot) === "ralph-audit" &&
     basename(dirname(packageRoot)) === ".claude" &&
-    hasBundle(packageRoot)
+    hasBundle(packageRoot, ".runtime")
   ) {
     repoRoot = realpathSync.native(resolve(packageRoot, "../.."));
-  } else if (hasBundle(process.cwd()) && !samePath(process.cwd(), packageRoot)) {
+  } else if (hasCwdBundle() && !samePath(process.cwd(), packageRoot)) {
     repoRoot = realpathSync.native(process.cwd());
     cwdBundle = true;
   } else {
@@ -386,7 +406,7 @@ export function resolvePaths(readonly: boolean): RuntimePaths {
       // The caller's repository is the target; the package location only matters as a fallback.
       repoRoot = gitToplevel(process.cwd());
     } catch {
-      if (hasBundle(packageRoot)) repoRoot = realpathSync.native(packageRoot);
+      if (hasBundle(packageRoot, ".runtime")) repoRoot = realpathSync.native(packageRoot);
       else
         throw new RalphError("Could not resolve repository root. Set RALPH_REPO_ROOT explicitly.");
     }

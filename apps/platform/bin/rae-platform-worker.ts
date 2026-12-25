@@ -7,14 +7,20 @@ const command = process.argv[2];
 const projectMapFile = process.env.RAE_PROJECT_MAP_FILE;
 if (command === "doctor") {
   const { missing, problems } = await doctorWorkerEnvironment(process.env);
+  let surfaces: ReturnType<typeof doctorLocalClaimExecutor> = [];
+  if (!problems.length && projectMapFile)
+    try {
+      surfaces = doctorLocalClaimExecutor({ projectMapFile });
+    } catch (error) {
+      problems.push(error instanceof Error ? error.message : "project map check failed");
+    }
   console.log(
     JSON.stringify({
       experimental: true,
       status: problems.length ? "blocked" : "ready",
       missing,
       problems,
-      surfaces:
-        problems.length || !projectMapFile ? [] : doctorLocalClaimExecutor({ projectMapFile }),
+      surfaces,
     }),
   );
   process.exitCode = problems.length ? 1 : 0;

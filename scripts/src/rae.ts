@@ -48,7 +48,7 @@ async function execute(
     throw new Error(`Compiled entrypoint missing: ${path}; run the owning package build`);
   return new Promise((resolveExit, reject) => {
     const child = spawn(process.execPath, [path, ...args], { cwd, env, stdio: "inherit" });
-    const signals = ["SIGINT", "SIGTERM"] as const;
+    const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
     const handlers = signals.map((signal) => {
       const handler = (): void => {
         child.kill(signal);
@@ -67,7 +67,8 @@ async function execute(
     });
     child.once("close", (code, signal) => {
       cleanup();
-      resolveExit(code ?? (signal === "SIGINT" ? 130 : signal === "SIGTERM" ? 143 : 1));
+      const bySignal: Record<string, number> = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };
+      resolveExit(code ?? bySignal[signal ?? ""] ?? 1);
     });
   });
 }
@@ -309,7 +310,7 @@ export async function main(args: string[]): Promise<number> {
       );
     }
     default:
-      throw new Error(`Unknown command: ${command}`);
+      throw new Error(`Unknown command: ${command}. Run: npm run rae -- --help`);
   }
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

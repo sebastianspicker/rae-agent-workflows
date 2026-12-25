@@ -1,85 +1,63 @@
-/* Run catalogue: a dense ledger of runs, newest first. */
+/* The run list. */
+
+.index {
+  display: block;
+  min-width: 0;
+  padding: var(--s4) var(--s3);
+}
 
 .index__head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--s3);
-  min-height: 2.75rem;
-  padding: var(--s2) var(--s3);
-  border-bottom: var(--hair);
+  padding-left: var(--s3);
 }
 
 .index__head h1 {
-  font-family: var(--mono);
-  font-size: var(--t-2xs);
-  font-weight: 600;
-  letter-spacing: var(--track-label);
-  text-transform: uppercase;
+  font-size: var(--t-lg);
 }
 
 .index__head h1:focus {
   outline: none;
+  box-shadow: none;
 }
 
-.filter-chip {
-  display: inline-flex;
+.run-filter {
+  display: flex;
   align-items: center;
   gap: var(--s2);
-  height: 1.625rem;
-  padding: 0 var(--s2);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  font-family: var(--mono);
-  font-size: var(--t-xs);
-  font-weight: 500;
-  transition: border-color var(--dur-fast) var(--ease);
+  color: var(--ink-2);
 }
 
-.filter-chip:hover {
-  border-color: var(--line-strong);
+.run-filter select {
+  width: auto;
+  min-height: 2rem;
+  margin: 0;
+  padding-block: 0;
+  font-size: var(--t-sm);
 }
 
-.filter-chip__k {
-  color: var(--mute);
-  font-size: var(--t-2xs);
-  font-weight: 400;
-  letter-spacing: var(--track-label);
-  text-transform: uppercase;
-}
-
-.filter-chip[data-active="true"] {
-  border-color: var(--trace);
-  background: var(--trace-wash);
-}
-
-.run-search {
-  display: grid;
-  gap: var(--s1);
+.index > .state-line,
+.run-search,
+.index__empty {
   padding: var(--s3);
-  border-bottom: var(--hair);
 }
 
-.index__state {
-  padding: var(--s4) var(--s3);
-}
-
-/* Rows: state · task · run ID · phase · age. */
 .run-list {
-  display: grid;
+  margin-top: var(--s2);
 }
 
 .run-row {
   display: grid;
-  grid-template-columns: 9.5rem minmax(0, 1fr) minmax(0, 14rem) 8rem 4.5rem;
-  grid-template-areas: "state task id phase time";
-  align-items: baseline;
-  gap: var(--s4);
+  gap: var(--s1);
   width: 100%;
   padding: var(--s3);
-  border-bottom: var(--hair);
+  border: 0;
+  border-radius: var(--radius);
+  background: none;
   text-align: left;
-  transition: background-color var(--dur-fast) var(--ease);
+  cursor: pointer;
 }
 
 .run-row:hover {
@@ -87,164 +65,45 @@
 }
 
 .run-row[aria-current="true"] {
-  background: var(--trace-wash);
-  box-shadow: inset 2px 0 0 var(--trace);
-}
-
-.run-row:focus-visible {
-  outline-offset: -2px;
-}
-
-.run-row__state {
-  grid-area: state;
-  display: inline-flex;
-  align-items: center;
-  gap: var(--s2);
-  color: var(--mute);
-  font-family: var(--mono);
-  font-size: var(--t-2xs);
-  font-weight: 500;
-  letter-spacing: var(--track-label);
-  text-transform: uppercase;
-  white-space: nowrap;
-}
-
-.run-row[data-state="hold"] .run-row__state {
-  color: var(--hold);
-}
-
-.run-row[data-state="pass"] .run-row__state {
-  color: var(--proof);
-}
-
-.run-row[data-state="active"] .run-row__state {
-  color: var(--trace);
-}
-
-.run-row[data-state="error"] .run-row__state {
-  color: var(--fault);
-}
-
-/* A filled square means a recorded pass only; failures keep the open square in fault colour. */
-.run-row[data-state="pass"] .sq {
-  background: currentColor;
+  background: var(--sunk);
+  box-shadow: inset 3px 0 0 var(--ink);
 }
 
 .run-row__task {
-  grid-area: task;
-  overflow: hidden;
   display: -webkit-box;
+  overflow: hidden;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
-  color: var(--ink);
-  font-size: var(--t-sm);
-  font-weight: 500;
-  line-height: 1.4;
+  font-weight: 600;
+  line-height: 1.3;
   overflow-wrap: anywhere;
 }
 
-.run-row__id,
-.run-row__phase,
-.run-row__time {
-  overflow: hidden;
-  color: var(--mute);
-  font-family: var(--mono);
-  font-size: var(--t-xs);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* Long run ids are cut in the middle by the renderer; the full id is in the title. */
+.run-row__state,
 .run-row__id {
-  grid-area: id;
-  color: var(--ink-2);
-}
-
-.run-row__phase {
-  grid-area: phase;
-}
-
-.run-row__time {
-  grid-area: time;
-  text-align: right;
-}
-
-.index__more {
-  margin: var(--s3) auto;
   display: flex;
+  align-items: center;
+  gap: var(--s2);
+  color: var(--ink-2);
+  font-size: var(--t-sm);
+}
+
+.run-row__state[data-state="hold"] {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.run-row__id {
+  overflow-wrap: anywhere;
 }
 
 .index__empty {
   display: grid;
   justify-items: start;
-  gap: var(--s2);
-  padding: var(--s6) var(--s3);
+  gap: var(--s3);
 }
 
-.index__empty strong {
-  font-size: var(--t-md);
-  font-weight: 600;
-}
-
+/* Keeps an option such as --project on one line. */
 .index__empty span {
-  color: var(--ink-2);
-}
-
-.index__empty .btn {
-  margin-top: var(--s2);
-}
-
-.index__foot {
-  padding: var(--s3);
-  color: var(--mute);
-  font-family: var(--mono);
-  font-size: var(--t-2xs);
-  line-height: 1.6;
-}
-
-/* The full-width catalogue (list view below 90rem) sits in the same bordered panel. */
-body[data-run-view="list"] .index,
-body:not([data-run-view]) .index {
-  border: var(--hair);
-  border-radius: var(--radius);
-  background: var(--surface);
-}
-
-@media (max-width: 64rem) {
-  .run-row {
-    grid-template-columns: 8.5rem minmax(0, 1fr) minmax(0, 11rem) 4rem;
-    grid-template-areas: "state task id time";
-  }
-
-  .run-row__phase {
-    display: none;
-  }
-}
-
-/* Beside the record on wide windows, the catalogue uses the compact stacked row. */
-@media (min-width: 90rem) {
-  body[data-run-view] .run-row {
-    grid-template-columns: minmax(0, 1fr) auto;
-    grid-template-areas:
-      "state time"
-      "task task"
-      "id id";
-    gap: var(--s1) var(--s3);
-    padding: var(--s3);
-  }
-
-  body[data-run-view] .run-row__phase {
-    display: none;
-  }
-}
-
-@media (max-width: 47.5rem) {
-  .run-row {
-    grid-template-columns: minmax(0, 1fr) auto;
-    grid-template-areas:
-      "state time"
-      "task task"
-      "id id";
-    gap: var(--s1) var(--s3);
-  }
+  white-space: pre-line;
 }

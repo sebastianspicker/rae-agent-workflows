@@ -21,9 +21,16 @@ node integrations/agent-adapters/dist/generate-adapters.js
 node integrations/agent-adapters/dist/generate-adapters.js --check
 ```
 
-In `--check` mode, optional personal mirrors (for example `CLAUDE.md`) are
-compared only when git tracks them; untracked or ignored mirrors are skipped
-with a notice. Write mode is unchanged.
+Optional mirrors (for example `CLAUDE.md`) are compared and written only when
+they already exist and git tracks them; untracked, ignored and symlinked mirrors
+are skipped with a notice. Write mode also skips a mirror when git cannot say
+whether it is tracked. `--refresh-personal-mirrors` makes write mode
+overwrite untracked and ignored mirrors; git holds no copy of them, so save
+your own text first. Symlinked mirrors are never written.
+
+`--check` also fails for files below `content/<runner>/skills/` that the
+manifest does not declare, for example after a stage or runner was removed. The
+generator does not delete them.
 
 The generator writes only below `integrations/agent-adapters/content/` and the
 mirror paths the manifest declares, and never below `.git/` or `.github/`.

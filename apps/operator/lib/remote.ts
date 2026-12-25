@@ -22,6 +22,9 @@ export interface RemoteProxy {
 
 export const MAX_REMOTE_RESPONSE_BYTES = 1024 * 1024;
 const MAX_REQUEST_BYTES = 64 * 1024;
+const UPSTREAM_TIMEOUT_MS = 15_000;
+/** Longer than the 60 s the upstream console allows a worktree cleanup. */
+const UPSTREAM_CLEANUP_TIMEOUT_MS = 65_000;
 const SAFE_PROJECT_ID = /^[A-Za-z0-9_-]{8,64}$/;
 const SAFE_RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SAFE_WORKFLOW_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -300,13 +303,18 @@ async function readResponseBody(response: Response): Promise<Buffer> {
 }
 
 /** Maps a failed or timed-out upstream exchange to a gateway status without its raw message. */
-function upstreamFailure(error: unknown): HttpError {
+function upstreamFailure(error: unknown, mutation: boolean): HttpError {
   if (error instanceof Error && "status" in error && typeof error.status === "number") {
     return error as HttpError;
   }
   const name = error instanceof Error ? error.name : "";
   return name === "TimeoutError" || name === "AbortError"
-    ? remoteError("remote operator timed out", 504)
+    ? remoteError(
+        mutation
+          ? "remote operator timed out; the outcome is unknown, refresh the run"
+          : "remote operator timed out",
+        504,
+      )
     : remoteError("remote operator is unreachable", 502);
 }
 
@@ -347,6 +355,7 @@ export function createRemoteOperatorProxy({
       const body = ["POST", "PUT", "PATCH"].includes(req.method ?? "")
         ? await readRequestBody(req)
         : null;
+      const mutation = req.method !== "GET" && req.method !== "HEAD";
       const authorization = `Bearer ${readRemoteTokenFile(tokenFile)}`;
       let response: Response;
       try {
@@ -358,10 +367,14 @@ export function createRemoteOperatorProxy({
           },
           body: body?.length ? new Uint8Array(body) : undefined,
           redirect: "manual",
-          signal: AbortSignal.timeout(15_000),
+          signal: AbortSignal.timeout(
+            mutation && url.pathname.endsWith("/cleanup")
+              ? UPSTREAM_CLEANUP_TIMEOUT_MS
+              : UPSTREAM_TIMEOUT_MS,
+          ),
         });
       } catch (error) {
-        throw upstreamFailure(error);
+        throw upstreamFailure(error, mutation);
       }
       if (response.status >= 300 && response.status < 400) {
         await response.body?.cancel().catch(() => {});
@@ -383,7 +396,7 @@ export function createRemoteOperatorProxy({
       try {
         responseBody = await readResponseBody(response);
       } catch (error) {
-        throw upstreamFailure(error);
+        throw upstreamFailure(error, mutation);
       }
       return {
         status: response.status,

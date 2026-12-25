@@ -1,10 +1,21 @@
 #!/usr/bin/env node
 /** Creates and safely cleans pipeline-owned worktrees using fd-relative state writes. */
 import { execFileSync } from "node:child_process";
-import { closeSync, fsyncSync, mkdirSync, readSync, realpathSync, writeSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  readdirSync,
+  readSync,
+  realpathSync,
+  writeSync,
+} from "node:fs";
 import { randomUUID } from "node:crypto";
 import { relative, resolve } from "node:path";
 import { isContainedRelative } from "../src/primitives/paths.js";
+import { lockOwnerAlive } from "../src/primitives/stale-lock.js";
+import { getOperatorControlPath, readOperatorControl } from "../src/run/operator-control.js";
 import { openDirectoryAt, openFileAt, openParent, openRoot, renameAt } from "@rae/fs-bridge";
 
 const PHASE_ORDER = [
@@ -186,13 +197,43 @@ function assertOwnedCleanup(worktree: string, state: OwnershipState): ValidatedO
   return canonical;
 }
 
+/**
+ * Refuses while a run in this worktree is active, waits for a person, or was approved and not yet
+ * resumed: its plan, checkpoints and evidence exist only here. A run whose process died keeps its
+ * lock file and stays cleanable, as does one that was stopped.
+ */
+function assertNoOpenRun(worktree: string): void {
+  const runs = resolve(worktree, ".pipeline", "runs");
+  if (!existsSync(runs)) return;
+  const directories = readdirSync(runs, { withFileTypes: true }).filter((entry) =>
+    entry.isDirectory(),
+  );
+  for (const runId of directories.map(({ name }) => name).sort()) {
+    const lock = resolve(runs, runId, "autonomous.lock");
+    const active = lockOwnerAlive(lock);
+    // Without a control file and a live owner the directory was only initialized, not run.
+    const started = existsSync(getOperatorControlPath(runId, worktree));
+    if (!active && !started) continue;
+    const status = started ? readOperatorControl(runId, worktree).status : "starting";
+    if (!active && status !== "waiting" && !(status === "running" && !existsSync(lock))) continue;
+    throw new Error(
+      `refusing cleanup: run ${runId} is ${active ? `still active (${status})` : status === "waiting" ? "waiting for a decision" : "recorded as running without an active process: approved and not resumed, or interrupted"}. To give it up, first run: npm run rae -- agent stop --run-id ${runId} --project-root ${shellQuote(worktree)}`,
+    );
+  }
+}
+
 /** Refuses on non-ignored changes; returns gitignored leftovers (excluding runtime state) as info. */
 function assertCleanOwnedWorktree(worktree: string): string[] {
   if (
     !gitSucceeds(worktree, ["diff", "--quiet", "--ignore-submodules", "--", "."]) ||
     !gitSucceeds(worktree, ["diff", "--cached", "--quiet", "--ignore-submodules", "--", "."])
   ) {
-    throw new Error("refusing cleanup: owned worktree has uncommitted changes");
+    const changed = git(worktree, ["diff", "HEAD", "--name-only", "-z"], true)
+      .split("\0")
+      .filter(Boolean);
+    throw new Error(
+      `refusing cleanup: owned worktree has uncommitted changes${changed.length ? ` at: ${changed.slice(0, 5).join(", ")}${changed.length > 5 ? ` and ${changed.length - 5} more` : ""}` : ""}. Commit or discard them first`,
+    );
   }
   const runtimeState = (entry: string): boolean =>
     entry === ".pipeline/pipeline-state.json" || entry.startsWith(".pipeline/runs/");
@@ -235,8 +276,17 @@ function cleanupWorktree(target: string): void {
   if (git(worktree, ["branch", "--show-current"], true) !== workspace.branch) {
     throw new Error("refusing cleanup: branch ownership does not match");
   }
+  assertNoOpenRun(worktree);
   const ignoredLeftovers = assertCleanOwnedWorktree(worktree);
-  git(primary, ["merge-base", "--is-ancestor", `refs/heads/${workspace.branch}`, "HEAD"]);
+  if (!gitSucceeds(primary, ["rev-parse", "--verify", "--quiet", `refs/heads/${workspace.branch}`]))
+    throw new Error(`refusing cleanup: branch ${workspace.branch} does not exist`);
+  if (
+    !gitSucceeds(primary, ["merge-base", "--is-ancestor", `refs/heads/${workspace.branch}`, "HEAD"])
+  ) {
+    throw new Error(
+      `refusing cleanup: branch ${workspace.branch} has commits that HEAD of ${primary} does not contain. Merge it first. After a squash or rebase merge Git cannot see that its changes arrived, so remove the worktree and the branch yourself once you have checked them`,
+    );
+  }
   git(primary, ["worktree", "remove", "--force", worktree]);
   git(primary, ["branch", "-d", "--", workspace.branch]);
   process.stdout.write(
@@ -467,7 +517,7 @@ function writePipelineState(init: InitializedWorkspace): void {
       `${JSON.stringify(pipelineState(runId, createdAt, workspace, options.useWorktree), null, 2)}\n`,
     );
     process.stdout.write(
-      `Pipeline initialized:\n  run_id:         ${runId}\n  workspace_mode: ${mode}\n  workspace_root: ${workspaceRoot}\n  primary_root:   ${projectRoot}\n  branch:         ${branch}\n  run_dir:        ${resolve(workspaceRoot, runDirectory)}\n  trace:          ${resolve(workspaceRoot, runDirectory, "trace.jsonl")}\n  state:          ${resolve(workspaceRoot, ".pipeline/pipeline-state.json")}\n\nNext step:\n  ${options.useWorktree ? `cd ${shellQuote(workspaceRoot)} && ` : ""}rae-pipeline run-stage --run-id ${runId} --phase arm\n`,
+      `Pipeline initialized:\n  run_id:         ${runId}\n  workspace_mode: ${mode}\n  workspace_root: ${workspaceRoot}\n  primary_root:   ${projectRoot}\n  branch:         ${branch}\n  run_dir:        ${resolve(workspaceRoot, runDirectory)}\n  trace:          ${resolve(workspaceRoot, runDirectory, "trace.jsonl")}\n  state:          ${resolve(workspaceRoot, ".pipeline/pipeline-state.json")}\n\nNext step:\n  ${options.useWorktree ? `cd ${shellQuote(workspaceRoot)} && ` : ""}npm run rae -- orchestrate run-stage --run-id ${runId} --phase arm\n`,
     );
   } finally {
     if (pipeline >= 0) closeSync(pipeline);

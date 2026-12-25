@@ -1,9 +1,9 @@
 /** Project, run, and event loading with stale-selection guards. */
 
 import { api, eventStream, setConnection, showError, showToast } from "./api.js";
-import { elements, state } from "./state.js";
-import { renderEvents, renderRun, renderRuns } from "./render.js";
-import { focusSelectedTask, showRunCatalogue } from "./navigation.js";
+import { currentRun, elements, selectedSummary, state } from "./state.js";
+import { EVENTS_PAUSED, renderEvents, renderRun, renderRuns } from "./render.js";
+import { focusSelectedTask, renderProviderChoice, showRunCatalogue } from "./navigation.js";
 import { runBootstrapSteps } from "./bootstrap.js";
 import { loadWorkflows, refreshWorkflowLocks } from "./workflows.js";
 import type { OperatorEvent, OperatorRun } from "./types.js";
@@ -67,16 +67,29 @@ function setStreamStatus(text: string, live = false): void {
   status.replaceChildren(spinner, document.createTextNode(` ${text}`));
 }
 
+function unavailableCopy(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  if ((error as { status?: number }).status === 401 || message.startsWith("Missing session token"))
+    return "Reopen the URL printed by the operator server.";
+  // fetch rejects with a TypeError when nothing answers.
+  if (error instanceof TypeError)
+    return "The operator server did not answer. Check that it is still running.";
+  return `The operator server could not list the runs: ${message}`;
+}
+
 /** Replaces the run catalogue with an unavailable notice and reports the error. */
 export function showRunsUnavailable(error: unknown): void {
-  setConnection("error", "Unavailable", "Local session");
-  elements["runs-loading"].hidden = true;
-  elements["workspace-empty"].hidden = true;
-  elements["runs-empty"].hidden = false;
-  elements["runs-empty"].querySelector("strong")!.textContent = "Runs unavailable";
-  elements["runs-empty"].querySelector("span")!.textContent =
-    "Reopen the URL printed by the operator server.";
+  state.runsError = unavailableCopy(error);
+  connection.catalogueHealthy = false;
+  renderConnection();
+  renderRuns();
+  renderRun();
   showError(error);
+}
+
+function catalogueRecovered(): void {
+  state.runsError = null;
+  setFeedHealth("catalogueHealthy", true);
 }
 
 export async function loadProjects(): Promise<void> {
@@ -87,16 +100,14 @@ export async function loadProjects(): Promise<void> {
   );
   state.projectId = state.projects[0]?.id ?? null;
   elements["new-run-button"].disabled = !state.projectId;
+  state.runsError = null;
+  connection.catalogueHealthy = true;
   const demo = document.documentElement.dataset.demo === "true";
   connection.label = demo ? "Mock-only demo" : "Local session";
   connection.detail = demo ? "No repository access or publish controls" : "No publish controls";
   renderConnection();
-  const health = data.provider_health;
-  const warning = elements["start-provider-warning"];
-  warning.hidden = !health || health.ok;
-  if (health && !health.ok) {
-    warning.textContent = `Provider ${health.provider} is not ready: ${health.detail ?? "doctor failed"}`;
-  }
+  state.providerHealth = data.provider_health ?? null;
+  renderProviderChoice();
   if (state.projectId) {
     await runBootstrapSteps([
       { run: loadExecutionProfiles, onError: showError },
@@ -112,6 +123,7 @@ export async function loadProjects(): Promise<void> {
   } else {
     elements["runs-loading"].hidden = true;
     renderRuns();
+    renderRun();
   }
 }
 
@@ -143,14 +155,24 @@ export async function loadExecutionProfiles(): Promise<void> {
 
 export async function loadRuns(preserveSelection = true): Promise<void> {
   const generation = ++state.runsGeneration;
+  // A page still loading belongs to the previous generation and will never clear this itself.
+  state.runsLoadingMore = false;
   const projectId = state.projectId;
   if (!projectId) return;
   elements["runs-loading"].hidden = false;
   elements["runs-empty"].hidden = true;
-  const data = await api<RunsPage>(
-    `/projects/${encodeURIComponent(projectId)}/runs?limit=100&view=summary`,
-  );
+  let data: RunsPage;
+  try {
+    data = await api<RunsPage>(
+      `/projects/${encodeURIComponent(projectId)}/runs?limit=100&view=summary`,
+    );
+  } catch (error) {
+    // The failure of a project that is no longer selected is not the current one's.
+    if (!isCurrentRunList(generation, projectId)) return;
+    throw error;
+  }
   if (!isCurrentRunList(generation, projectId)) return;
+  catalogueRecovered();
   state.runs = data.runs;
   state.runsCursor = data.next_cursor;
   state.runsHasMore = Boolean(data.next_cursor);
@@ -214,7 +236,8 @@ export async function refreshRunSummaries(): Promise<void> {
     throw error;
   }
   if (!isCurrentRunList(generation, projectId) || state.runsLoadingMore) return;
-  setFeedHealth("catalogueHealthy", true);
+  catalogueRecovered();
+  const before = selectedSummary();
   const ids = new Set(data.runs.map((run) => run.id));
   const oldest = data.runs[data.runs.length - 1];
   // Rows from "load more" survive only when older than the first page; anything the server no
@@ -230,6 +253,21 @@ export async function refreshRunSummaries(): Promise<void> {
   }
   renderRuns();
   refreshWorkflowLocks();
+  followSelectedSummary(before);
+}
+
+/** The event stream may be down, so a changed summary row also refreshes the open run. */
+function followSelectedSummary(before: OperatorRun | null): void {
+  const after = selectedSummary();
+  if (!before || !after) return;
+  if (before.status !== after.status || before.updated_at !== after.updated_at) {
+    if (after.status === "unreadable") {
+      // The last detail describes a state that nobody can confirm any more.
+      state.runDetail = null;
+      renderRun();
+    } else void loadRunDetail(state.detailGeneration, state.projectId, state.runId);
+    if (before.status === "unreadable") void loadEvents();
+  } else if (!currentRun()) renderRun();
 }
 
 /** Polls run summaries while the tab is visible so holds and relative times stay current. */
@@ -248,12 +286,15 @@ export async function selectRun(runId: string | null): Promise<void> {
   state.runId = runId;
   state.runDetail = null;
   state.detailError = null;
-  state.detailLoading = Boolean(runId);
+  // An unreadable run has nothing to ask for beyond its row.
+  const unreadable = selectedSummary()?.status === "unreadable";
+  state.detailLoading = Boolean(runId) && !unreadable;
   const generation = ++state.detailGeneration;
   const projectId = state.projectId;
   renderRuns();
   renderRun();
-  await Promise.all([loadEvents(), loadRunDetail(generation, projectId, runId)]);
+  if (unreadable) await loadEvents();
+  else await Promise.all([loadEvents(), loadRunDetail(generation, projectId, runId)]);
 }
 
 /**
@@ -281,31 +322,34 @@ async function dropMissingRun(runId: string): Promise<void> {
   showToast(`Run ${runId} is no longer available.`, "notice");
 }
 
+let issuedDetails = 0;
+let appliedDetail = 0;
+
 async function loadRunDetail(
   generation: number,
   projectId: string | null,
   runId: string | null,
 ): Promise<void> {
   if (!projectId || !runId) return;
+  const request = ++issuedDetails;
+  // Several readers overlap; an answer older than the one on screen is stale.
+  const current = () =>
+    generation === state.detailGeneration &&
+    projectId === state.projectId &&
+    runId === state.runId &&
+    request > appliedDetail;
+  let applied = false;
   try {
     const data = await api<{ run: OperatorRun }>(
       `/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}`,
     );
-    if (
-      generation !== state.detailGeneration ||
-      projectId !== state.projectId ||
-      runId !== state.runId
-    )
-      return;
+    if (!current()) return;
+    appliedDetail = request;
+    applied = true;
     state.runDetail = data.run;
     state.detailError = null;
   } catch (error) {
-    if (
-      generation !== state.detailGeneration ||
-      projectId !== state.projectId ||
-      runId !== state.runId
-    )
-      return;
+    if (!current()) return;
     if ((error as { status?: number }).status === 404) {
       await dropMissingRun(runId);
       return;
@@ -313,11 +357,7 @@ async function loadRunDetail(
     state.detailError = error instanceof Error ? error.message : String(error);
     showError(error);
   } finally {
-    if (
-      generation === state.detailGeneration &&
-      projectId === state.projectId &&
-      runId === state.runId
-    ) {
+    if (applied || current()) {
       state.detailLoading = false;
       renderRun();
     }
@@ -342,51 +382,89 @@ export async function loadEvents(): Promise<void> {
     renderConnection();
   }
   renderEvents();
-  if (!projectId || !runId) return;
-  const pageController = new AbortController();
-  state.streamAbort = pageController;
-  let page: Awaited<ReturnType<typeof loadEventPages>>;
+  if (!projectId || !runId || selectedSummary()?.status === "unreadable") return;
+  const controller = new AbortController();
+  state.streamAbort = controller;
+  const tail: EventTail = { projectId, runId, generation, controller, events: [], after: 0 };
   try {
-    page = await loadEventPages(projectId, runId, pageController, generation);
+    if (await loadEventPages(tail)) followHistory(tail);
   } catch (error) {
     if (!isCurrentEventSelection(generation, projectId, runId)) return;
-    state.eventError = error instanceof Error ? error.message : String(error);
-    setStreamStatus("Stream unavailable");
-    renderEvents();
-    showError(error);
-    return;
+    if (!isPhaseActive(error)) showError(error);
+    void retryHistory(tail, error);
   }
-  if (!page) return;
-  if (!isCurrentEventSelection(generation, projectId, runId)) return;
-  state.events = page.events;
-  state.eventIds = new Set(page.events.map((event) => event.seq));
-  state.eventAfter = page.next_after;
-  renderEvents();
-  void streamEvents(generation, projectId, runId);
 }
 
-async function loadEventPages(
-  projectId: string,
-  runId: string,
-  controller: AbortController,
-  generation: number,
-): Promise<EventsPage | null> {
+/** One selection's history: a retry resumes after the last page that arrived. */
+interface EventTail {
+  projectId: string;
+  runId: string;
+  generation: number;
+  controller: AbortController;
+  events: OperatorEvent[];
+  after: number;
+}
+
+function isPhaseActive(error: unknown): boolean {
+  return (error as { code?: string }).code === "phase_active";
+}
+
+function backoff(failures: number): number {
+  return Math.min(STREAM_BACKOFF_MAX_MS, STREAM_BACKOFF_BASE_MS * 2 ** (failures - 1));
+}
+
+function followHistory(tail: EventTail): void {
+  state.eventError = null;
+  state.events = tail.events;
+  state.eventIds = new Set(tail.events.map((event) => event.seq));
+  state.eventAfter = tail.after;
+  renderEvents();
+  void streamEvents(tail.generation, tail.projectId, tail.runId);
+}
+
+async function retryHistory(tail: EventTail, cause: unknown): Promise<void> {
+  const { generation, projectId, runId, controller } = tail;
+  let error = cause;
+  for (let failures = 1; ; failures += 1) {
+    const delay = backoff(failures);
+    if (isPhaseActive(error)) {
+      state.eventError = EVENTS_PAUSED;
+      setStreamStatus("");
+    } else {
+      state.eventError = error instanceof Error ? error.message : String(error);
+      setStreamStatus(`Stream unavailable · retrying in ${Math.round(delay / 1000)} s`);
+    }
+    renderEvents();
+    await pause(delay, controller.signal);
+    if (!isCurrentEventSelection(generation, projectId, runId)) return;
+    try {
+      if (await loadEventPages(tail)) followHistory(tail);
+      return;
+    } catch (next) {
+      if (!isCurrentEventSelection(generation, projectId, runId)) return;
+      error = next;
+    }
+  }
+}
+
+/** Reads every remaining page into the tail; false when the selection moved on. */
+async function loadEventPages(tail: EventTail): Promise<boolean> {
+  const { projectId, runId, generation, controller } = tail;
   try {
-    const events: OperatorEvent[] = [];
-    let after = 0;
     for (;;) {
       const page = await api<EventsPage>(
-        `/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/events?limit=200&after=${after}`,
+        `/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/events?limit=200&after=${tail.after}`,
         { signal: controller.signal },
       );
-      if (!isCurrentEventSelection(generation, projectId, runId)) return null;
-      events.push(...page.events);
-      if (!page.has_more) return { events, next_after: page.next_after, has_more: false };
-      if (page.next_after <= after) throw new Error("Event pagination did not advance");
-      after = page.next_after;
+      if (!isCurrentEventSelection(generation, projectId, runId)) return false;
+      if (page.has_more && page.next_after <= tail.after)
+        throw new Error("Event pagination did not advance");
+      tail.events.push(...page.events);
+      tail.after = page.next_after;
+      if (!page.has_more) return true;
     }
   } catch (error) {
-    if (error instanceof Error && error.name === "AbortError") return null;
+    if (error instanceof Error && error.name === "AbortError") return false;
     throw error;
   }
 }
@@ -434,12 +512,16 @@ async function streamEvents(generation: number, projectId: string, runId: string
         controller.abort();
         return;
       }
-      if (!response.ok) throw new Error(`Event stream unavailable (${response.status})`);
-      if (failures > 0) setStreamStatus("Live verification", true);
-      failures = 0;
-      setFeedHealth("streamHealthy", true);
-      await consumeEventStream(response, generation, projectId, runId);
+      if (!response.ok) throw await streamFailure(response);
+      // A 200 can still carry stream_error, so only an event or a clean end counts as recovery.
+      const recovered = () => {
+        if (failures > 0) setStreamStatus("Live verification", true);
+        failures = 0;
+        setFeedHealth("streamHealthy", true);
+      };
+      await consumeEventStream(response, generation, projectId, runId, recovered);
       if (!isCurrentEventSelection(generation, projectId, runId)) return;
+      recovered();
       // Refresh only the selected durable state; historical runs and event rows stay in place.
       await loadRunDetail(state.detailGeneration, projectId, runId);
     } catch (error) {
@@ -449,13 +531,25 @@ async function streamEvents(generation: number, projectId: string, runId: string
       )
         return;
       failures += 1;
-      delay = Math.min(STREAM_BACKOFF_MAX_MS, STREAM_BACKOFF_BASE_MS * 2 ** (failures - 1));
-      setFeedHealth("streamHealthy", false);
-      setStreamStatus(`Stream lost · retrying in ${Math.round(delay / 1000)} s`);
+      delay = backoff(failures);
+      if (isPhaseActive(error)) {
+        // Expected while the engine writes: wait quietly, without reporting a lost connection.
+        setStreamStatus("Waiting for the write phase to end");
+      } else {
+        setFeedHealth("streamHealthy", false);
+        setStreamStatus(`Stream lost · retrying in ${Math.round(delay / 1000)} s`);
+      }
     }
     if (!isCurrentEventSelection(generation, projectId, runId)) return;
     await pause(delay, controller.signal);
   }
+}
+
+async function streamFailure(response: Response): Promise<Error> {
+  const body = (await response.json().catch(() => null)) as { error?: { code?: string } } | null;
+  return Object.assign(new Error(`Event stream unavailable (${response.status})`), {
+    code: body?.error?.code,
+  });
 }
 
 async function openEventStream(
@@ -475,6 +569,7 @@ async function consumeEventStream(
   generation: number,
   projectId: string,
   runId: string,
+  onEvent: () => void,
 ): Promise<void> {
   if (!response.body) throw new Error("Event stream response has no body");
   const reader = response.body.getReader();
@@ -488,22 +583,23 @@ async function consumeEventStream(
     }
     if (done) {
       buffer += decoder.decode();
-      if (buffer.trim()) appendStreamEvents([buffer]);
+      if (buffer.trim()) appendStreamEvents([buffer], onEvent);
       scheduleEventRender(generation, projectId, runId);
       break;
     }
     buffer += decoder.decode(value, { stream: true });
     const lines = buffer.split("\n");
     buffer = lines.pop() ?? "";
-    appendStreamEvents(lines);
+    appendStreamEvents(lines, onEvent);
     scheduleEventRender(generation, projectId, runId);
   }
 }
 
-function appendStreamEvents(lines: string[]): void {
+function appendStreamEvents(lines: string[], onEvent: () => void): void {
   for (const line of lines.filter(Boolean)) {
     const event = JSON.parse(line) as OperatorEvent;
     if (event.event === "stream_error") throw new Error("Event stream unavailable");
+    onEvent();
     if (event.seq && !state.eventIds.has(event.seq)) {
       state.eventIds.add(event.seq);
       state.events.push(event);
@@ -520,11 +616,22 @@ function scheduleEventRender(generation: number, projectId: string, runId: strin
   });
 }
 
+/** True when opening another run now would take over what the operator is doing. */
+function operatorIsBusy(selected: string | null): boolean {
+  return (
+    state.runId !== selected ||
+    elements["confirm-dialog"].open ||
+    elements["start-dialog"].open ||
+    elements["checkpoint-rationale"].value.trim() !== ""
+  );
+}
+
 export async function waitForNewRun(
   previousIds: ReadonlySet<string>,
   projectId = state.projectId,
   acceptedRunId?: string,
 ): Promise<void> {
+  const selected = state.runId;
   for (let attempt = 0; attempt < 20; attempt += 1) {
     if (state.projectId !== projectId) return;
     const data = await api<RunsPage>(
@@ -537,6 +644,11 @@ export async function waitForNewRun(
       : candidates.length === 1
         ? candidates[0]
         : null;
+    if (discovered && operatorIsBusy(selected)) {
+      await refreshRunSummaries().catch(() => {});
+      showToast(`Run ${discovered.id} has started. It is in the run list.`, "notice");
+      return;
+    }
     if (discovered) {
       if (document.body) document.body.dataset.runView = "selected";
       state.runs = data.runs;
@@ -546,7 +658,7 @@ export async function waitForNewRun(
     }
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
-  await loadRuns();
+  await refreshRunSummaries();
   showToast(
     "Start accepted, but the new run is not identified yet. Check All runs before starting again.",
     "notice",

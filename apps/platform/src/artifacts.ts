@@ -323,11 +323,13 @@ export function createArtifactService({
         );
         return { ...artifact, objectKey, uploadUrl, expiresInSeconds: 300 };
       } catch (error) {
-        try {
-          await store.abandonArtifactReservation({ ...request, id: artifactId });
-        } catch {
-          if (error instanceof Error) Object.assign(error, { cleanupFailed: true });
-        }
+        // A keyed retry maps to this reservation, so only an unkeyed one is abandoned.
+        if (!idempotencyKey)
+          try {
+            await store.abandonArtifactReservation({ ...request, id: artifactId });
+          } catch {
+            if (error instanceof Error) Object.assign(error, { cleanupFailed: true });
+          }
         throw error;
       }
     },

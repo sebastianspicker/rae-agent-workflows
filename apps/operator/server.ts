@@ -54,6 +54,7 @@ const STATIC_ROOT_FILES = new Map<string, string>([
   ["/", "index.html"],
   ["/index.html", "index.html"],
   ["/favicon.svg", "favicon.svg"],
+  ["/favicon-hold.svg", "favicon-hold.svg"],
 ]);
 const API_PREFIX = "/api/v1";
 
@@ -224,7 +225,10 @@ function errorResponse(
       : explicit
         ? candidate.message
         : scrubEngineMessage(candidate.message, knownRoots);
-  sendJson(res, status, { error: { status, message } });
+  const guarded = "code" in candidate && candidate.code === "E_PIPELINE_PHASE_ACTIVE";
+  sendJson(res, status, {
+    error: { status, message, ...(guarded ? { code: "phase_active" } : {}) },
+  });
 }
 
 /** Locates a run through the catalog and remembers its workspace root for error scrubbing. */
@@ -437,12 +441,16 @@ async function routeApi(
         limit,
         view: view ?? "detail",
       });
+      const owned = controller.ownedRunId;
       sendJson(res, 200, {
         ...page,
-        runs:
-          view === "summary"
-            ? page.runs
-            : page.runs.map((run) => publicRun(run as InternalRun, controller.ownedRunId)),
+        runs: page.runs.map((run) => {
+          const detail = publicRun(run as InternalRun, owned);
+          if (view !== "summary") return detail;
+          // Containment controls must not wait for the detail request.
+          const { stop, interrupt } = detail.controls ?? {};
+          return { ...run, controls: { stop, interrupt } };
+        }),
       });
       return;
     }
@@ -483,13 +491,10 @@ async function routeApi(
   if (action === "events" && parts[7] === "stream" && parts.length === 8) {
     requireMethod(req, "GET");
     const after = positiveInteger(url.searchParams.get("after"), 0, 10_000_000);
-    streamEvents(
-      req,
-      res,
-      await locateKnownRun(context, project, runId, "summary"),
-      after,
-      context.tailHub,
-    );
+    const run = await locateKnownRun(context, project, runId, "summary");
+    // Refuse before the stream headers, so a guarded phase does not look like a dropped stream.
+    if (run.guarded) paginatedEvents(run);
+    streamEvents(req, res, run, after, context.tailHub);
     return;
   }
   requireMethod(req, "POST");
@@ -705,7 +710,13 @@ export async function handleOperatorRequest(
   context: OperatorContext,
 ): Promise<void> {
   try {
-    const url = new URL(req.url ?? "/", context.origin);
+    let url: URL;
+    try {
+      url = new URL(req.url ?? "/", context.origin);
+    } catch {
+      errorResponse(res, Object.assign(new Error("invalid request target"), { status: 400 }));
+      return;
+    }
     if (url.pathname.startsWith(API_PREFIX)) {
       await routeApi(req, res, url, context);
     } else {

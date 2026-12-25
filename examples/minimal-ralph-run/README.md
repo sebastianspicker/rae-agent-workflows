@@ -13,10 +13,10 @@ npm run rae -- ralph --list-stories
 ## Embedded bootstrap for another repository
 
 ```bash
-mkdir -p /tmp/rae-demo-repo
-npm run rae -- workflow repo-audit bootstrap /tmp/rae-demo-repo
-cp /tmp/rae-demo-repo/.claude/ralph-audit/prd.json.example /tmp/rae-demo-repo/.claude/ralph-audit/prd.json
-(cd /tmp/rae-demo-repo && MODE=audit node .claude/ralph-audit/dist/src/cli.js --check)
+mkdir -p "$HOME/rae-demo-repo"
+npm run rae -- workflow repo-audit bootstrap "$HOME/rae-demo-repo"
+cp "$HOME/rae-demo-repo/.claude/ralph-audit/prd.json.example" "$HOME/rae-demo-repo/.claude/ralph-audit/prd.json"
+(cd "$HOME/rae-demo-repo" && MODE=audit node .claude/ralph-audit/dist/src/cli.js --check)
 ```
 
 The bootstrapped install is self-contained Node (`dist/src/cli.js`); there is no

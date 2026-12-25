@@ -8,11 +8,13 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { RalphError } from "./errors.js";
+import { lockState } from "./lock.js";
 import { atomicWriteRelative } from "./safe-fs.js";
 import { appendProgress, recordLearning, writeProgress } from "./state.js";
 import { isWithin, isoUtc, isoUtcCompact, safeRelativePath } from "./util.js";
@@ -42,6 +44,9 @@ const require = createRequire(import.meta.url);
 /** Receipt written by bootstrap; --force only replaces a directory that carries it. */
 const INSTALL_MARKER = ".ralph-install.json";
 const INSTALL_KIND = "ralph-audit-embedded";
+/** Local state and dependencies an embedded install must not put under version control. */
+const INSTALL_IGNORE =
+  "/.runtime/\n/node_modules/\n/archive/\n/prd.json\n/progress.txt\n/progress.log.md\n";
 const BRIDGE_ADDON = "rae_fs_bridge.node";
 
 /** True when the directory is a Ralph embedded install: its receipt, or a pre-receipt manifest. */
@@ -130,6 +135,21 @@ function assertBootstrapSource(sourceRoot: string, bridgeRoot: string): void {
     throw new RalphError(`cannot bootstrap; missing build inputs: ${missing.join(", ")}`);
 }
 
+/** Keeps an edited INSTRUCTIONS.md, which is the user's story policy, before it is replaced. */
+function backupPolicy(sourceRoot: string, destination: string): void {
+  const policy = join(destination, "INSTRUCTIONS.md");
+  if (!lstatSync(policy, { throwIfNoEntry: false })?.isFile()) return;
+  const current = readFileSync(policy);
+  if (current.equals(readFileSync(join(sourceRoot, "INSTRUCTIONS.md")))) return;
+  const backup = `${policy}.bak`;
+  if (!lstatSync(backup, { throwIfNoEntry: false }))
+    writeFileSync(backup, current, { flag: "wx", mode: 0o600 });
+  else if (!readFileSync(backup).equals(current))
+    throw new RalphError(
+      `refusing to replace the edited ${policy}: ${backup} already holds another version; move it first`,
+    );
+}
+
 export function bootstrap(target: string, force = false, sourceRoot = packageRoot()): string {
   const targetRoot = existingDirectory(target, "target repo");
   const claude = join(targetRoot, ".claude");
@@ -161,6 +181,9 @@ export function bootstrap(target: string, force = false, sourceRoot = packageRoo
           );
       }
     }
+    if (lockState(helperPaths(destination)).held)
+      throw new RalphError(`refusing to replace ${destination}: a Ralph run holds its lock`);
+    backupPolicy(sourceRoot, destination);
     // The receipt is overwritten below. prd.json, .runtime/, audit/ and learnings.md stay.
     for (const name of OWNED_PAYLOAD)
       rmSync(join(destination, name), { recursive: true, force: true });
@@ -216,6 +239,8 @@ export function bootstrap(target: string, force = false, sourceRoot = packageRoo
       2,
     )}\n`,
   );
+  if (!lstatSync(join(destination, ".gitignore"), { throwIfNoEntry: false }))
+    atomicWriteRelative(destination, ".gitignore", INSTALL_IGNORE);
   writeReceipt("installed");
   return destination;
 }
@@ -233,23 +258,25 @@ export function generateProgress(prdPath: string, outputPath: string): void {
   writeProgress(paths, prd, output);
 }
 
-export function syncAgents(rootPath: string): void {
+/** Returns whether AGENTS.md was changed. */
+export function syncAgents(rootPath: string): boolean {
   const root = existingDirectory(rootPath, "Ralph root");
   const learnings = join(root, "learnings.md");
   const agents = join(root, "AGENTS.md");
-  if (!existsSync(learnings) || !existsSync(agents)) return;
+  if (!existsSync(learnings) || !existsSync(agents)) return false;
   const latest = readFileSync(learnings, "utf8")
     .split("\n")
     .filter((line) => line.startsWith("- Note: "))
     .at(-1);
-  if (!latest) return;
+  if (!latest) return false;
   const current = readFileSync(agents, "utf8");
-  if (current.split("\n").includes(latest)) return;
+  if (current.split("\n").includes(latest)) return false;
   const heading = "## Learned Patterns";
   const next = current.includes(heading)
     ? current.replace(heading, () => `${heading}\n\n${latest}`)
     : `${current.trimEnd()}\n\n${heading}\n\n${latest}\n`;
   atomicWriteRelative(root, "AGENTS.md", next);
+  return true;
 }
 
 export function recordLearningEntry(
@@ -307,7 +334,13 @@ export function archiveState(
   options: { prdCopy?: string; repoRoot?: string } = {},
 ): string {
   const source = existingDirectory(sourcePath, "source root");
-  const repoRoot = options.repoRoot ? existingDirectory(options.repoRoot, "repo root") : source;
+  // An embedded install keeps report_dir relative to the repository that holds it.
+  const embedded = basename(source) === "ralph-audit" && basename(dirname(source)) === ".claude";
+  const repoRoot = options.repoRoot
+    ? existingDirectory(options.repoRoot, "repo root")
+    : embedded
+      ? resolve(source, "../..")
+      : source;
   const archive = resolve(archivePath);
   if (archive === dirname(archive))
     throw new RalphError("archive root must not be filesystem root");
@@ -340,6 +373,8 @@ export function archiveState(
       !isWithin(realpathSync.native(repoRoot), realpathSync.native(reports))
     )
       throw new RalphError(`defaults.report_dir resolves outside the repository: ${reportDir}`);
+    if (!existsSync(reports))
+      process.stderr.write(`[ralph][WARN] no reports archived; directory not found: ${reports}\n`);
     mkdirSync(dirname(join(target, reportDir)), { recursive: true, mode: 0o700 });
     copy(reports, reportDir);
   }

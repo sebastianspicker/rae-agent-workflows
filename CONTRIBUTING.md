@@ -79,7 +79,10 @@ For a prepared public checkout without private tests:
 npm run verify -- --skip-install --skip-tests
 ```
 
-Use `npm run verify --` when dependencies still need to be installed.
+`verify` itself is compiled, so a fresh checkout first needs
+`npm ci --ignore-scripts && npm run build`. Without `--skip-install`, `verify` then
+installs both lockfiles again.
+A suite without tests in the checkout is reported as skipped, never as passed.
 `--skip-build` reuses an existing build, as CI does after its own build step.
 `--skip-tests` omits private local suites and reports `VERDICT: PARTIAL`;
 public CI uses it. Omit this option for full local verification.

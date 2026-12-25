@@ -25,6 +25,7 @@
     "**/*.ts"
   ],
   "exclude": [
+    "design-preview",
     "dist",
     "node_modules"
   ]

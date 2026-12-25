@@ -21,6 +21,7 @@ sandbox:
 capabilities:
   - adversarial-review
   - drift-detect
+# Declared for the manifest contract; RAE does not enforce these limits.
 limits:
   timeout_ms: 60000
   max_output_kb: 1024

@@ -51,8 +51,8 @@ silently auto-detected as code-writing backends.
 To run the pipeline as intended, a platform/runner should support:
 
 - Scoped contexts per phase or worker, with no implicit cross-talk.
-- Fresh phase sessions. The Codex executor is serial; bounded fan-out is an
-  adapter capability only when an approved contract explicitly assigns it)
+- Fresh phase sessions. Graph runs use one to four concurrent readers and one
+  writer at a time; `--legacy-linear` runs are serial.
 - Filesystem access to read the codebase and write
   `.pipeline/runs/<run-id>/...` artifacts.
 - Current documentation or search access through an explicitly configured

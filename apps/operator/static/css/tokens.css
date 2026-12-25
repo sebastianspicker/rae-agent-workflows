@@ -1,139 +1,67 @@
 /*
- * Operator tokens. Interface text is set in the system sans; everything the runtime recorded
- * (IDs, references, digests, counts, timestamps) is set in Plex Mono. Colour is semantic only:
- * trace (interaction and path), hold (a human is required), proof (recorded pass), fault
- * (failure or destructive action). The hues come from the brand mark in docs/assets/brand/.
+ * The only colour and type source for the console, the documentation site, the diagrams and the
+ * logo files (scripts/src/brand-assets.ts reads it). Each hue has one meaning:
+ * link = you can act on it, hold = a person must decide, pass = recorded pass, fail = failure or
+ * destructive action. Hold is always a filled area with --on-hold on top, never a text colour.
  */
 
 @font-face {
-  font-family: "Plex Mono";
+  font-family: "Atkinson Hyperlegible Next";
   font-style: normal;
-  font-weight: 400;
+  font-weight: 200 800;
   font-display: swap;
-  src: url("../fonts/plex-mono-400.woff2") format("woff2");
+  src: url("../fonts/atkinson-hyperlegible-next.woff2") format("woff2");
 }
 
 @font-face {
-  font-family: "Plex Mono";
+  font-family: "Atkinson Hyperlegible Mono";
   font-style: normal;
-  font-weight: 500;
+  font-weight: 200 800;
   font-display: swap;
-  src: url("../fonts/plex-mono-500.woff2") format("woff2");
+  src: url("../fonts/atkinson-hyperlegible-mono.woff2") format("woff2");
 }
 
-@font-face {
-  font-family: "Plex Mono";
-  font-style: normal;
-  font-weight: 600;
-  font-display: swap;
-  src: url("../fonts/plex-mono-600.woff2") format("woff2");
-}
-
-/*
- * Colours come in two equivalent forms. Browsers without light-dark() get the plain light
- * block below, the dark values under the OS preference (unless a light choice is stored) or an
- * explicit [data-theme="dark"]. Browsers with light-dark() use the @supports block further
- * down. Both follow the OS live, or a stored choice that the theme control writes to
- * [data-theme]. With no OS preference and no stored choice the supporting path is dark
- * (`color-scheme: dark light` resolves to its first entry); the fallback path is light.
- */
 :root {
-  color-scheme: light;
-  --bg: #f4f6f7;
-  --surface: #ffffff;
-  --sunk: #eef1f3;
-  --ink: #14232b;
-  --ink-2: #384c57;
-  --mute: #566a74;
-  --line: #dbe1e5;
-  --line-strong: #768892;
-  --trace: #1d4ed8;
-  --trace-wash: #e4ebfc;
-  --hold: #9a3f1c;
-  --hold-wash: #f7eae3;
-  --proof: #0a6b58;
-  --proof-wash: #e0f0ea;
-  --fault: #b42318;
-  --fault-wash: #fbe9e7;
-  --on-accent: #fbfcfc;
-  --scrim: rgb(20 35 43 / 55%);
-  --lift:
-    0 1px 0 rgb(20 35 43 / 4%), 0 0 0 1px transparent, 0 24px 64px -24px rgb(20 35 43 / 35%);
-}
+  /* Follows the system; the theme control pins it with [data-theme]. */
+  color-scheme: light dark;
 
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    color-scheme: dark;
-    --bg: #0b1115;
-    --surface: #10181d;
-    --sunk: #080d10;
-    --ink: #ecf2f1;
-    --ink-2: #b4c3c9;
-    --mute: #8c9fa8;
-    --line: #1f2b32;
-    --line-strong: #5b7583;
-    --trace: #8aabff;
-    --trace-wash: #16223d;
-    --hold: #f29a74;
-    --hold-wash: #2a1c15;
-    --proof: #5ccfb1;
-    --proof-wash: #10291f;
-    --fault: #ff8f80;
-    --fault-wash: #2e1714;
-    --on-accent: #0b1115;
-    --scrim: rgb(5 10 13 / 72%);
-    --lift: 0 1px 0 transparent, 0 0 0 1px rgb(0 0 0 / 30%), 0 24px 64px -24px rgb(0 0 0 / 70%);
-  }
-}
+  --bg: light-dark(#ffffff, #14171a);
+  --sunk: light-dark(#f1f3f5, #1d2125);
+  --ink: light-dark(#0f1316, #f2f4f5);
+  --ink-2: light-dark(#4b555d, #aab4bb);
+  --line: light-dark(#d5dade, #343b41);
+  --edge: light-dark(#76818a, #7c8891);
+  --link: light-dark(#1d4ed8, #8fb0ff);
+  --hold: #ffc400;
+  --on-hold: #0f1316;
+  --pass: light-dark(#0a6b58, #5ccfb1);
+  --fail: light-dark(#b42318, #ff8f80);
+  --on-fail: light-dark(#ffffff, #14171a);
+  --scrim: rgb(15 19 22 / 60%);
 
-:root[data-theme="dark"] {
-  color-scheme: dark;
-  --bg: #0b1115;
-  --surface: #10181d;
-  --sunk: #080d10;
-  --ink: #ecf2f1;
-  --ink-2: #b4c3c9;
-  --mute: #8c9fa8;
-  --line: #1f2b32;
-  --line-strong: #5b7583;
-  --trace: #8aabff;
-  --trace-wash: #16223d;
-  --hold: #f29a74;
-  --hold-wash: #2a1c15;
-  --proof: #5ccfb1;
-  --proof-wash: #10291f;
-  --fault: #ff8f80;
-  --fault-wash: #2e1714;
-  --on-accent: #0b1115;
-  --scrim: rgb(5 10 13 / 72%);
-  --lift: 0 1px 0 transparent, 0 0 0 1px rgb(0 0 0 / 30%), 0 24px 64px -24px rgb(0 0 0 / 70%);
-}
+  /* One family in two widths. Mono only for values a person may copy or compare. */
+  --sans: "Atkinson Hyperlegible Next", ui-sans-serif, system-ui, sans-serif;
+  --mono: "Atkinson Hyperlegible Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
 
-@supports (color: light-dark(#000, #fff)) {
-:root {
-  color-scheme: dark light;
-  --bg: light-dark(#f4f6f7, #0b1115);
-  --surface: light-dark(#ffffff, #10181d);
-  --sunk: light-dark(#eef1f3, #080d10);
-  --ink: light-dark(#14232b, #ecf2f1);
-  --ink-2: light-dark(#384c57, #b4c3c9);
-  --mute: light-dark(#566a74, #8c9fa8);
-  --line: light-dark(#dbe1e5, #1f2b32);
-  --line-strong: light-dark(#768892, #5b7583);
-  --trace: light-dark(#1d4ed8, #8aabff);
-  --trace-wash: light-dark(#e4ebfc, #16223d);
-  --hold: light-dark(#9a3f1c, #f29a74);
-  --hold-wash: light-dark(#f7eae3, #2a1c15);
-  --proof: light-dark(#0a6b58, #5ccfb1);
-  --proof-wash: light-dark(#e0f0ea, #10291f);
-  --fault: light-dark(#b42318, #ff8f80);
-  --fault-wash: light-dark(#fbe9e7, #2e1714);
-  --on-accent: light-dark(#ffffff, #0b1115);
-  --scrim: light-dark(rgb(20 35 43 / 55%), rgb(5 10 13 / 72%));
-  --lift:
-    0 1px 0 light-dark(rgb(20 35 43 / 4%), transparent),
-    0 0 0 1px light-dark(transparent, rgb(0 0 0 / 30%)),
-    0 24px 64px -24px light-dark(rgb(20 35 43 / 35%), rgb(0 0 0 / 70%));
+  --t-sm: 0.875rem;
+  --t-md: 1rem;
+  --t-lg: 1.1875rem;
+  --t-xl: 1.4375rem;
+  --t-2xl: 1.875rem;
+
+  /* 4px steps. */
+  --s1: 0.25rem;
+  --s2: 0.5rem;
+  --s3: 0.75rem;
+  --s4: 1rem;
+  --s5: 1.5rem;
+  --s6: 2rem;
+  --s7: 3rem;
+
+  --radius: 6px;
+  --control-h: 2.5rem;
+  --topbar-h: 3.75rem;
+  --gutter: clamp(1rem, 2.4vw, 1.75rem);
 }
 
 :root[data-theme="light"] {
@@ -142,49 +70,4 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-}
-}
-
-:root {
-  /* Faces: the system sans for the interface, Plex Mono for recorded values. */
-  --sans:
-    ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial,
-    sans-serif;
-  --mono: "Plex Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-
-  /* Type scale: 1.2 ratio from 13px. */
-  --t-2xs: 0.6875rem; /* 11 */
-  --t-xs: 0.75rem; /* 12 */
-  --t-sm: 0.8125rem; /* 13 */
-  --t-md: 0.9375rem; /* 15 */
-  --t-lg: 1.125rem; /* 18 */
-  --t-xl: 1.375rem; /* 22 */
-  --t-2xl: 1.75rem; /* 28 */
-  --t-3xl: 2.25rem; /* 36 */
-  --t-4xl: 2.75rem; /* 44 */
-  --track-label: 0.06em;
-
-  /* Space: 4px base. */
-  --s1: 0.25rem;
-  --s2: 0.5rem;
-  --s3: 0.75rem;
-  --s4: 1rem;
-  --s5: 1.5rem;
-  --s6: 2rem;
-  --s7: 3rem;
-  --s8: 4rem;
-
-  /* Frame */
-  --gutter: clamp(1rem, 3.5vw, 2.5rem);
-  --measure: 88rem;
-  --topbar-h: 3.25rem;
-  --radius: 3px;
-  --hair: 1px solid var(--line);
-  --control-h: 2rem;
-  --row-h: 2.25rem;
-
-  /* Motion */
-  --dur-fast: 120ms;
-  --dur-base: 160ms;
-  --ease: cubic-bezier(0.2, 0, 0, 1);
 }

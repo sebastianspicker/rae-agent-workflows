@@ -72,8 +72,8 @@ npm run verify -- --skip-install
 ## 5. Bootstrap the embedded template into another repo
 
 ```bash
-mkdir -p /tmp/rae-demo-repo
-npm run rae -- workflow repo-audit bootstrap /tmp/rae-demo-repo
+mkdir -p "$HOME/rae-demo-repo"
+npm run rae -- workflow repo-audit bootstrap "$HOME/rae-demo-repo"
 ```
 
 ## What this demonstrates

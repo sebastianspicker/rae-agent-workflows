@@ -8,7 +8,7 @@ export function tokenize(text: string): Set<string> {
   return new Set(
     text
       .toLowerCase()
-      .replace(/[^a-z0-9\s]/g, " ")
+      .replace(/[^\p{L}\p{N}\s]/gu, " ")
       .split(/\s+/)
       .filter((t) => t.length > 1),
   );
@@ -19,6 +19,8 @@ export function tokenize(text: string): Set<string> {
  * Accepts either raw strings or pre-tokenized Sets for performance.
  */
 export function tokenSimilarity(a: string | Set<string>, b: string | Set<string>): number {
+  // Texts without a single token are only comparable as they are.
+  if (typeof a === "string" && a === b) return 1;
   const tokA = typeof a === "string" ? tokenize(a) : a;
   const tokB = typeof b === "string" ? tokenize(b) : b;
   const emptySimilarity = similarityForEmptySets(tokA, tokB);
@@ -29,7 +31,6 @@ export function tokenSimilarity(a: string | Set<string>, b: string | Set<string>
 }
 
 export function similarityForEmptySets(a: Set<string>, b: Set<string>): number | undefined {
-  if (a.size === 0 && b.size === 0) return 1;
   return a.size === 0 || b.size === 0 ? 0 : undefined;
 }
 
@@ -80,7 +81,12 @@ export function mergeOrAppend(
   finding: TaggedFinding,
   tokenCache: Map<string, Set<string>>,
 ): void {
-  const existing = merged.find((candidate) => isSimilar(candidate, finding, tokenCache));
+  // A reviewer who lists two findings means two findings.
+  const existing = merged.find(
+    (candidate) =>
+      !candidate.source_models.includes(finding._source) &&
+      isSimilar(candidate, finding, tokenCache),
+  );
   if (existing) mergeFinding(existing, finding);
   else merged.push(toDedupFinding(finding));
 }
@@ -91,6 +97,7 @@ export function isSimilar(
   tokenCache: Map<string, Set<string>>,
 ): boolean {
   return (
+    candidate.description === finding.description ||
     tokenSimilarity(
       cachedTokenize(candidate.description, tokenCache),
       cachedTokenize(finding.description, tokenCache),
@@ -107,9 +114,9 @@ export function cachedTokenize(text: string, cache: Map<string, Set<string>>): S
 }
 
 export function mergeFinding(existing: DedupFinding, incoming: TaggedFinding): void {
+  recordMergedFinding(existing, incoming);
   addSourceModel(existing, incoming._source);
   promoteSeverity(existing, incoming);
-  copyMissingEvidence(existing, incoming);
   copyMissingSuggestion(existing, incoming);
   copyMissingTraceId(existing, incoming);
   mergeRequirementIds(existing, incoming.covers_requirement_ids);
@@ -133,8 +140,16 @@ export function fillOnlyIfAbsent<T extends object, K extends keyof T>(
   if (incomingValue && !existing[field]) existing[field] = incomingValue;
 }
 
-export function copyMissingEvidence(existing: DedupFinding, incoming: TaggedFinding): void {
-  fillOnlyIfAbsent(existing, incoming, "evidence");
+/** The v1 report has no field for merged findings, so evidence keeps their id and text. */
+export function recordMergedFinding(existing: DedupFinding, incoming: TaggedFinding): void {
+  const record = [
+    `Merged finding ${incoming.id} from ${incoming._source} (${incoming.severity}): ${incoming.description}`,
+    incoming.evidence && `Evidence: ${incoming.evidence}`,
+    incoming.suggestion && `Suggestion: ${incoming.suggestion}`,
+  ]
+    .filter(Boolean)
+    .join(" | ");
+  existing.evidence = existing.evidence ? `${existing.evidence}\n${record}` : record;
 }
 
 export function copyMissingSuggestion(existing: DedupFinding, incoming: TaggedFinding): void {

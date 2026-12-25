@@ -21,7 +21,13 @@ import {
 import { completeReviewLoop, invokeRunner, runOnePhase } from "./autonomous-execution.js";
 import { printFinal, writeRunReport } from "./autonomous-report.js";
 import { appendTraceEvent, projectOperatorEvents } from "./trace.js";
-import { getRunDir, readJsonStrict, writeJson } from "./state.js";
+import {
+  discoverWorkspaceCandidateRoots,
+  getRunDir,
+  readJsonStrict,
+  resolveWorkspaceRootForRun,
+  writeJson,
+} from "./state.js";
 import {
   checkpointPolicy,
   clearStopRequest,
@@ -33,6 +39,7 @@ import {
   setRunStatus,
 } from "./operator-control.js";
 import { ensureRuntimeStateReadable, inspectRuntimeStateGuard } from "./runtime-state-guard.js";
+import { lockOwnerAlive } from "../primitives/stale-lock.js";
 import { projectGraph, recordRunMemory } from "../graph/index.js";
 import { runGraphWorkflow } from "../workflow/workflow-runtime.js";
 import { recordWorkflowV22Signal } from "../workflow/workflow-v22-reducer.js";
@@ -310,13 +317,34 @@ function recordFreshCommandResume(
   });
 }
 
+/**
+ * Finds the workspace of a run. A guard names its run in a file outside the provider's reach, so
+ * it comes first: the run state in the workspace may be damaged while a writer runs.
+ */
+function controlWorkspaceRoot(runId: string, projectRoot: string): string {
+  for (const root of new Set([projectRoot, ...discoverWorkspaceCandidateRoots(projectRoot)])) {
+    try {
+      const guard = inspectRuntimeStateGuard(root);
+      if (guard.found && guard.runId === runId) return root;
+    } catch {
+      // An unreadable guard is reported when its own workspace is read.
+    }
+  }
+  return resolveWorkspaceRootForRun(runId, projectRoot);
+}
+
 function controlCommandContext(
   options: AutonomousActionOptions,
   command?: string,
 ): ControlCommandContext {
-  if (!options["run-id"]) throw new Error("control command requires --run-id <id>");
-  const workspaceRoot = requireDirectory(options["project-root"] ?? process.cwd(), "project root");
-  assertGitRepository(workspaceRoot);
+  if (!options["run-id"])
+    throw new Error(
+      "control command requires --run-id <id>; run ids are the directory names in <git-common-dir>/rae-worktrees and in .pipeline/runs",
+    );
+  const projectRoot = requireDirectory(options["project-root"] ?? process.cwd(), "project root");
+  assertGitRepository(projectRoot);
+  // Runs live in their own worktrees; like `resume`, control commands work from the primary checkout.
+  const workspaceRoot = controlWorkspaceRoot(options["run-id"], projectRoot);
   if (command === "stop") {
     // Stop only touches the control file and trace, which the guard tolerates, so it must not
     // wait for a live guarded phase (which may run for the whole timeout) to finish.
@@ -331,9 +359,12 @@ function controlCommandContext(
     }
   }
   ensureRuntimeStateReadable(workspaceRoot, { expectedRunId: options["run-id"] });
-  const state = readJsonStrict(resolve(workspaceRoot, ".pipeline", "pipeline-state.json"));
+  const statePath = resolve(workspaceRoot, ".pipeline", "pipeline-state.json");
+  const notFound = `run ${options["run-id"]} was not found in ${projectRoot} or its worktrees; pass --project-root for another repository`;
+  if (!existsSync(statePath)) throw new Error(notFound);
+  const state = readJsonStrict(statePath);
   if (state.run_id !== options["run-id"]) {
-    throw new Error(`run-id mismatch: workspace has ${state.run_id}`);
+    throw new Error(`run-id mismatch: ${notFound} (this workspace has ${state.run_id})`);
   }
   if (typeof state.run_id !== "string") throw new Error("pipeline state is missing run_id");
   return { workspaceRoot, runId: state.run_id, state };
@@ -376,7 +407,7 @@ export function runControlCommand(command: string, options: AutonomousActionOpti
         schema_version: "1.0.0",
         run_id: context.runId,
         workspace_root: context.workspaceRoot,
-        active_lock: existsSync(resolve(runDir, "autonomous.lock")),
+        active_lock: lockOwnerAlive(resolve(runDir, "autonomous.lock")),
         completed_gates: context.state.completed_gates ?? [],
         operator_control: readOperatorControl(context.runId, context.workspaceRoot),
         checkpoints: listCheckpoints(context.runId, context.workspaceRoot),
@@ -781,7 +812,12 @@ function handleLegacyFailure(
     );
     appendTraceEvent(
       context.runId,
-      { event: "run_blocked", phase: nextRunPhase(currentState), status: "blocked" },
+      {
+        event: "run_blocked",
+        phase: nextRunPhase(currentState),
+        status: "blocked",
+        message: error.message,
+      },
       context.workspaceRoot,
     );
   }
@@ -969,7 +1005,32 @@ function handleGraphFailure(
 ): void {
   const error = workflowError(caught);
   if (error.preserveControl === true) throw error;
+  if (readOperatorControl(context.runId, context.workspaceRoot).status === "completed") {
+    // The change is finished and recorded; a report or graph-memory problem does not undo that.
+    process.stderr.write(`WARNING: run ${context.runId} completed, but: ${error.message}\n`);
+    process.exitCode = 1;
+    return;
+  }
   if (error.workflowWaiting === true) {
+    const checkpointId = readOperatorControl(
+      context.runId,
+      context.workspaceRoot,
+    ).waiting_checkpoint_id;
+    appendTraceEvent(
+      context.runId,
+      {
+        event: "run_waiting",
+        phase:
+          listCheckpoints(context.runId, context.workspaceRoot).find(
+            (checkpoint) => checkpoint.checkpoint_id === checkpointId,
+          )?.phase ??
+          context.workflow?.entry_node ??
+          "workflow",
+        status: "waiting",
+        metadata: { checkpoint_id: checkpointId ?? null },
+      },
+      context.workspaceRoot,
+    );
     waitingReport(context, provider, runOptions);
     return;
   }
@@ -1018,20 +1079,30 @@ function requestRunStop(
   return control;
 }
 
+const STOP_SIGNAL_EXIT_CODES = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 } as const;
+
 /**
- * The first SIGINT/SIGTERM requests a graceful stop (the scheduler aborts and kills the provider
- * group); a second one exits at once. Returns the function that removes the handlers.
+ * The first SIGINT, SIGTERM or SIGHUP requests a graceful stop (the scheduler aborts and kills the
+ * provider group); a second one exits at once, and the worker then stops its provider because its
+ * parent is gone. Returns the function that removes the handlers.
  */
 function installStopSignalHandlers(context: AutonomousLifecycleContext): () => void {
   let signalled = false;
-  const handlers = (["SIGINT", "SIGTERM"] as const).map((name) => {
+  const handlers = (["SIGINT", "SIGTERM", "SIGHUP"] as const).map((name) => {
     const handler = () => {
-      if (signalled) process.exit(name === "SIGINT" ? 130 : 143);
+      if (signalled) process.exit(STOP_SIGNAL_EXIT_CODES[name]);
       signalled = true;
       try {
-        requestRunStop(context, () => context.workflow?.entry_node ?? "workflow");
+        // A write node's guard accepts the stop event only under the guard's own phase.
+        const guard = inspectRuntimeStateGuard(context.workspaceRoot, {
+          expectedRunId: context.runId,
+        });
+        requestRunStop(
+          context,
+          () => (guard.found ? guard.phase : null) ?? context.workflow?.entry_node ?? "workflow",
+        );
       } catch {
-        process.exit(name === "SIGINT" ? 130 : 143);
+        process.exit(STOP_SIGNAL_EXIT_CODES[name]);
       }
     };
     process.on(name, handler);

@@ -5,7 +5,7 @@ export interface TailRun {
   id: string;
   workspaceRoot: string;
   guarded?: boolean;
-  current_phase?: string;
+  current_phase?: string | null;
 }
 export interface TailEvent {
   seq: number;
