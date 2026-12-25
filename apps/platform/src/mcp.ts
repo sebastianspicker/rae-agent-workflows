@@ -95,7 +95,7 @@ export async function handleStreamableMcp({
     const value = await store.getRun(runId);
     if (!value || !projectVisible(principal, value.projectId))
       throw Object.assign(new Error("run not found"), { statusCode: 404 });
-    return value;
+    return publicRun(value);
   };
   registerTool(
     "rae_submit_run",
@@ -296,3 +296,4 @@ export function pageEncoding(body: unknown, result: (page: EventPage) => unknown
 }
 
 import { MAX_RUN_NODES } from "./store.js";
+import { publicRun } from "./store-types.js";

@@ -742,7 +742,9 @@ function blockReason(project: OperatorProject, run: DiscoveredDirectory): string
   }
   if (!message) return null;
   const clean = scrubMessage(sanitizeLogText(redact(message)), [project.root, run.workspaceRoot]);
-  return clean.slice(0, BLOCK_REASON_MAX) || null;
+  // Tools outside the known folders are named without their location; URLs stay readable.
+  const located = clean.replace(/(?<![\w<>.:/-])\/(?:[^\s/:"'`]+\/)+/gu, "<path>/");
+  return located.slice(0, BLOCK_REASON_MAX) || null;
 }
 
 function summarizeRun(project: OperatorProject, run: DiscoveredDirectory): InternalRun {

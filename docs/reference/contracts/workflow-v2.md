@@ -120,7 +120,9 @@ a read-only node that changed a file, the run ends and names the change, also wh
 the attempt itself failed. It resumes only after the change has been undone; the
 record of the breach then moves to `workflow/resolved-guards/` in the run
 directory. A changed or removed ignored file cannot be restored to its recorded
-state, so that case needs a new run. When a provider process may still be running,
+state, so that case needs a new run. The same holds when the run's request,
+workflow snapshot, checkpoints, control file or recorded attempts change while a
+read-only node runs; a stop request is allowed. When a provider process may still be running,
 the run ends, and only a later resume may start another attempt.
 
 In 2.1 and 2.2, an outgoing edge with condition `failure` or `blocking-findings`

@@ -426,8 +426,8 @@ Other route behavior:
   revision diffs and MCP runs in such projects.
 - Rebind answers an unknown worker, a worker of another project and a digest
   mismatch with one identical `409`.
-- A run read lists `nodes` (`{id, key, state}`) with `pinnedWorkerId` and the
-  two digests; `node.*` events carry `nodeKey`.
+- A run read lists `nodes` (`{id, key, state}`) with the two digests, but not the
+  assigned worker; `node.*` events carry `nodeKey`.
 - A request body with U+0000 or an unpaired surrogate, and a request target that
   cannot be parsed or contains a backslash, answer `400`.
 - Signals reply with the appended event (`id`, `type`, `payload`, `traceparent`,

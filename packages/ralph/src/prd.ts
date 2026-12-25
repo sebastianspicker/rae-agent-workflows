@@ -152,7 +152,9 @@ function checkPrd(paths: RuntimePaths, value: unknown, schema: object, overwrite
         `Story ${story.id} must contain exactly one Created <path>.md acceptance criterion`,
         EXIT.prd,
       );
-    const report = extractReportPath(created[0] ?? "", prd, paths, false, overwriteCheck);
+    // A finished story's own report is expected to exist; nothing writes it again.
+    const own = story.passes ? story.report_path : undefined;
+    const report = extractReportPath(created[0] ?? "", prd, paths, false, overwriteCheck, own);
     if (reports.has(report.toLowerCase()))
       throw new RalphError(
         `Story ${story.id} report path is already used by another story or by the report summary: ${report}`,
@@ -215,6 +217,7 @@ export function extractReportPath(
   paths: RuntimePaths,
   strict = true,
   overwriteCheck = true,
+  ownReport?: string,
 ): string {
   let first = CREATED.exec(line)?.[1] ?? "";
   first = first.replace(/^`|`$/gu, "").replace(/^\.\//u, "");
@@ -237,6 +240,7 @@ export function extractReportPath(
   if (
     !strict &&
     overwriteCheck &&
+    relativePath !== ownReport &&
     existsSync(absolute) &&
     relativePath !== reportDir &&
     !relativePath.startsWith(`${reportDir}/`) &&

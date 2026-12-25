@@ -59,6 +59,8 @@ export interface AutonomousRunContext {
 }
 
 export interface PhaseExecutionOptions extends Record<string, unknown> {
+  /** Aborts the provider call when the run is interrupted. */
+  abortSignal?: AbortSignal;
   provider?: AgentProvider | "auto";
   "agent-command"?: string;
   agentArgs?: readonly string[];
@@ -341,6 +343,7 @@ function providerRequest(
     runId: context.runId,
     workspaceRoot: context.workspaceRoot,
     schemaPath: state.schemaPath,
+    signal: options.abortSignal,
     outputPath: resolve(tempDir, `${phase}.json`),
     eventLogPath: state.eventLogPath,
     prompt: state.prompt,

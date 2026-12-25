@@ -416,7 +416,7 @@ export async function handlePlatformRequest(
       const run = await store.getRun(uuid.parse(match[1]));
       if (!run || !projectVisible(principal, run.projectId))
         return send(res, 404, { error: "run not found" });
-      if (req.method === "GET" && !match[2]) return send(res, 200, run);
+      if (req.method === "GET" && !match[2]) return send(res, 200, publicRun(run));
       if (req.method === "GET" && match[2] === "events") {
         const eventUrl = target;
         if (eventUrl.searchParams.get("stream") === "true") {
@@ -825,3 +825,4 @@ function errorStatus(error: unknown): number {
 }
 
 import { MAX_RUN_NODES } from "./store.js";
+import { publicRun } from "./store-types.js";

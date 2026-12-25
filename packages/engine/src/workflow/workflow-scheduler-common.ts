@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { writeExclusiveFileAtomic } from "../primitives/atomic-file.js";
+import { noteWrittenEvidence } from "./run-state-evidence.js";
 import { canonicalJson } from "./workflow-contract.js";
 import { validateNodeEnvelope } from "./workflow-envelope.js";
 import type { JsonValue } from "@rae/contracts";
@@ -49,10 +50,9 @@ export function persistEnvelope(runDir: string | null, envelope: WorkflowNodeEnv
   if (!runDir) return;
   const directory = resolve(runDir, "workflow", "attempts", envelope.node_id);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
-  writeExclusiveFileAtomic(
-    resolve(directory, envelopeFileName(envelope)),
-    `${JSON.stringify(envelope, null, 2)}\n`,
-  );
+  const pathValue = resolve(directory, envelopeFileName(envelope));
+  writeExclusiveFileAtomic(pathValue, `${JSON.stringify(envelope, null, 2)}\n`);
+  noteWrittenEvidence(pathValue);
 }
 
 /**

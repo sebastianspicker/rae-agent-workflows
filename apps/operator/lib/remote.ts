@@ -31,6 +31,8 @@ const SAFE_WORKFLOW_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SAFE_REVISION = /^[1-9][0-9]{0,8}$/;
 const SAFE_PROPOSAL_JOB_ID = /^proposal-[a-f0-9-]{36}$/;
 const SAFE_QUERY_VALUE = /^[A-Za-z0-9._-]{1,128}$/;
+/** A page cursor is base64url and contains a run id, so it can be longer than other values. */
+const SAFE_CURSOR = /^[A-Za-z0-9_-]{1,512}$/;
 const JSON_MEDIA_TYPES: ReadonlySet<string> = new Set(["application/json"]);
 const STREAM_MEDIA_TYPES: ReadonlySet<string> = new Set([
   "application/x-ndjson",
@@ -231,7 +233,8 @@ function decodeParts(pathname: string): string[] {
 function hasAllowedQuery(searchParams: URLSearchParams, allowed: ReadonlySet<string>): boolean {
   const seen = new Set<string>();
   for (const [key, value] of searchParams) {
-    if (!allowed.has(key) || seen.has(key) || !SAFE_QUERY_VALUE.test(value)) {
+    const pattern = key === "cursor" ? SAFE_CURSOR : SAFE_QUERY_VALUE;
+    if (!allowed.has(key) || seen.has(key) || !pattern.test(value)) {
       return false;
     }
     seen.add(key);

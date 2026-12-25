@@ -181,7 +181,12 @@ packages retain their own changelogs where applicable.
   discard also works with a damaged baseline copy or a replaced folder.
 - The console can stop a run during a write phase and shows why a run is blocked.
   Workflow edits are refused while a run is active or waiting, no longer because
-  of a lock left by a process that has ended.
+  of a lock left by a process that has ended. Remote mode pages through runs with
+  long ids.
+- A read-only graph node that changes the request, checkpoints, control file or
+  recorded attempts ends the run. Workflow 2.2 prompts name the directory of their
+  references. Interrupting a linear run also stops its provider.
+- Hosted platform: run reads no longer contain `pinnedWorkerId`.
 - Trailer cleaner, profile installer and adapter generator keep personal files,
   file modes and unpublished commits, and say what to do next when they refuse.
 - Graph memory, workflow 2.2 wait-state and checkpoint resolution use the

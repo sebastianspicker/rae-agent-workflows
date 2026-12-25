@@ -140,9 +140,9 @@ traces.
   deliberately detached descendant stopped, so inspect provider activity and
   the worktree before resuming.
 
-In a terminal, the first Ctrl-C (SIGINT) or SIGTERM during a graph-native
+In a terminal, the first Ctrl-C (SIGINT) or SIGTERM during
 `agent run` or `agent resume` requests the same stop as `agent stop`: the
-scheduler aborts, the provider process group is killed, the run is recorded as
+current step aborts, the provider process group is killed, the run is recorded as
 stopped with a report, and the lock is released. A second signal exits
 immediately (130 or 143) and may leave a stale lock.
 

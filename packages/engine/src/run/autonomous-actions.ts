@@ -38,6 +38,7 @@ import {
   resolveCheckpointById,
   setRunStatus,
 } from "./operator-control.js";
+import { killTrackedProcessGroups } from "../agents/bounded-process.js";
 import { ensureRuntimeStateReadable, inspectRuntimeStateGuard } from "./runtime-state-guard.js";
 import { lockOwnerAlive } from "../primitives/stale-lock.js";
 import { projectGraph, recordRunMemory } from "../graph/index.js";
@@ -697,23 +698,52 @@ async function runLegacyPhases(
   initialProvider: AgentProvider | "auto",
 ): Promise<AgentProvider | "auto" | null> {
   let provider = initialProvider;
-  for (const phase of phases) {
-    if (readOperatorControl(context.runId, context.workspaceRoot).stop_requested) {
-      publishStoppedRun(context, provider, phase, runOptions);
-      return null;
+  let current: AutonomousPhase | undefined = phases[0];
+  const interruption = new AbortController();
+  const removeSignalHandlers = installStopSignalHandlers(
+    context,
+    () => current ?? "arm",
+    () => interruption.abort(),
+  );
+  try {
+    for (const phase of phases) {
+      current = phase;
+      if (readOperatorControl(context.runId, context.workspaceRoot).stop_requested) {
+        publishStoppedRun(context, provider, phase, runOptions);
+        return null;
+      }
+      const mutationCheckpoint =
+        phase === "build" &&
+        ["before-mutation", "before-mutation-and-ship"].includes(controlPolicy);
+      if (mutationCheckpoint) {
+        const outcome = checkpointOutcome(context, provider, phase, "mutation", runOptions);
+        if (["stopped", "waiting"].includes(outcome)) return null;
+      }
+      if (phase === "release-readiness") completeReviewLoop(context.workspaceRoot, context.runId);
+      let result: LegacyPhaseResult;
+      try {
+        result = await runPhaseWithGitInvariant(context, phase, {
+          ...runOptions,
+          abortSignal: interruption.signal,
+        });
+      } catch (error) {
+        // Only the abort itself is a stop: a guard failure, or a provider that may still run, is not.
+        const failure = workflowError(error);
+        const aborted =
+          error === interruption.signal.reason ||
+          ("code" in failure && failure.code === "PROCESS_ABORTED");
+        const uncertain = failure.message.includes("containment_uncertain");
+        if (!interruption.signal.aborted || !aborted || uncertain) throw error;
+        publishStoppedRun(context, provider, phase, runOptions);
+        return null;
+      }
+      provider = result.agent_provider;
+      process.stderr.write(`RAE phase ${phase}: ${result.gate.status}\n`);
     }
-    const mutationCheckpoint =
-      phase === "build" && ["before-mutation", "before-mutation-and-ship"].includes(controlPolicy);
-    if (mutationCheckpoint) {
-      const outcome = checkpointOutcome(context, provider, phase, "mutation", runOptions);
-      if (["stopped", "waiting"].includes(outcome)) return null;
-    }
-    if (phase === "release-readiness") completeReviewLoop(context.workspaceRoot, context.runId);
-    const result = await runPhaseWithGitInvariant(context, phase, runOptions);
-    provider = result.agent_provider;
-    process.stderr.write(`RAE phase ${phase}: ${result.gate.status}\n`);
+    return provider;
+  } finally {
+    removeSignalHandlers();
   }
-  return provider;
 }
 
 function writeLegacySummaries(context: AutonomousLifecycleContext): void {
@@ -1082,27 +1112,34 @@ function requestRunStop(
 const STOP_SIGNAL_EXIT_CODES = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 } as const;
 
 /**
- * The first SIGINT, SIGTERM or SIGHUP requests a graceful stop (the scheduler aborts and kills the
- * provider group); a second one exits at once, and the worker then stops its provider because its
- * parent is gone. Returns the function that removes the handlers.
+ * The first SIGINT, SIGTERM or SIGHUP requests a graceful stop (the scheduler, or `onStop` in a
+ * linear run, aborts and kills the provider group). A second one exits at once: a provider of this
+ * process is killed first, and a worker stops its own because its parent is gone. Returns the
+ * function that removes the handlers.
  */
-function installStopSignalHandlers(context: AutonomousLifecycleContext): () => void {
+function installStopSignalHandlers(
+  context: AutonomousLifecycleContext,
+  phase: () => string,
+  onStop: () => void = () => {},
+): () => void {
   let signalled = false;
+  const exit = (name: keyof typeof STOP_SIGNAL_EXIT_CODES): never => {
+    killTrackedProcessGroups();
+    process.exit(STOP_SIGNAL_EXIT_CODES[name]);
+  };
   const handlers = (["SIGINT", "SIGTERM", "SIGHUP"] as const).map((name) => {
     const handler = () => {
-      if (signalled) process.exit(STOP_SIGNAL_EXIT_CODES[name]);
+      if (signalled) exit(name);
       signalled = true;
       try {
         // A write node's guard accepts the stop event only under the guard's own phase.
         const guard = inspectRuntimeStateGuard(context.workspaceRoot, {
           expectedRunId: context.runId,
         });
-        requestRunStop(
-          context,
-          () => (guard.found ? guard.phase : null) ?? context.workflow?.entry_node ?? "workflow",
-        );
+        requestRunStop(context, () => (guard.found ? guard.phase : null) ?? phase());
+        onStop();
       } catch {
-        process.exit(STOP_SIGNAL_EXIT_CODES[name]);
+        exit(name);
       }
     };
     process.on(name, handler);
@@ -1123,7 +1160,10 @@ async function runGraphWorkflowCommand(
   let removeSignalHandlers = (): void => {};
   try {
     prepareGraphRun(command, context);
-    removeSignalHandlers = installStopSignalHandlers(context);
+    removeSignalHandlers = installStopSignalHandlers(
+      context,
+      () => context.workflow?.entry_node ?? "workflow",
+    );
     completeGraphRun(
       context,
       (await runGraphWorkflow(

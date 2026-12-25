@@ -650,16 +650,24 @@ function assertBound(
     } catch (error) {
       // The provider temp tree may be reaped by the OS; cleanup and discard must still work.
       if (tolerateMissingMirror && label === "mirror" && code(error) === "ENOENT") continue;
+      if (label === "baseline store" && code(error) === "ENOENT") {
+        if (tolerateDamagedBaseline) continue;
+        throw damagedBaseline(journal, journalPath);
+      }
       throw error;
     }
     if (!equal(actual, expected)) throw new RalphError(`${label} identity changed`, EXIT.scope);
   }
   if (!tolerateDamagedBaseline && !baselineIntact(journal))
-    throw new RalphError(
-      `transaction baseline store does not match its manifest: ${journal.baseline_store}; inspect it and ${journalPath}, then run --discard-transaction ${journal.id} --force`,
-      EXIT.scope,
-    );
+    throw damagedBaseline(journal, journalPath);
   return journal;
+}
+
+function damagedBaseline(journal: TransactionJournal, journalPath: string): RalphError {
+  return new RalphError(
+    `transaction baseline store does not match its manifest: ${journal.baseline_store}; inspect it and ${journalPath}, then run --discard-transaction ${journal.id} --force`,
+    EXIT.scope,
+  );
 }
 
 function baselineIntact(journal: TransactionJournal): boolean {

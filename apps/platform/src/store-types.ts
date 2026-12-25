@@ -40,6 +40,11 @@ export interface RunView {
   repositoryDigest?: string | null;
   worktreeDigest?: string | null;
 }
+/** A run as API and MCP callers see it: the assigned worker is internal. */
+export function publicRun(run: RunView): Omit<RunView, "pinnedWorkerId"> {
+  const { pinnedWorkerId: _internal, ...visible } = run;
+  return visible;
+}
 export interface RunNodeView {
   id: string;
   key: string;

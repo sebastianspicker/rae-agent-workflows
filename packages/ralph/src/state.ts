@@ -5,7 +5,7 @@ import { atomicWriteRelative } from "./safe-fs.js";
 import { readRelative } from "./safe-fs.js";
 import { EXIT, RalphError } from "./errors.js";
 import { isoUtc, safeRelativePath, sha256 } from "./util.js";
-import { reloadPrd, storyById, validatePrdValue } from "./prd.js";
+import { createdLine, extractReportPath, reloadPrd, storyById, validatePrdValue } from "./prd.js";
 import type { Mode, Prd, RuntimePaths, Story } from "./types.js";
 
 function stable(value: unknown): string {
@@ -248,6 +248,17 @@ function reopen(story: Story): void {
 }
 
 export function resetStory(paths: RuntimePaths, prd: Prd, id: string): void {
+  const story = storyById(prd, id);
+  try {
+    // Without its record the story may not replace the report, so this has to be settled first.
+    extractReportPath(createdLine(story), prd, paths, false);
+  } catch (error) {
+    if (!story.passes) throw error;
+    throw new RalphError(
+      `Story ${id} cannot be reset while its report exists outside ${prd.defaults.report_dir}: move or delete ${story.report_path ?? "the report"} first`,
+      EXIT.scope,
+    );
+  }
   updateStatus(paths, prd, [id], reopen);
   clearFailure(paths, id);
 }

@@ -60,7 +60,7 @@ every mutation. Revision upload also computes and verifies the supplied digest.
 ## Run reads, node events and streams
 
 `GET /api/v2/runs/<id>` and the MCP run reads list `nodes` as
-`{id, key, state}`, ordered by `key`, and include `pinnedWorkerId`,
+`{id, key, state}`, ordered by `key`, and include
 `repositoryDigest` and `worktreeDigest` (`null` when unset). The payloads of
 `node.succeeded` and `node.failed` events carry `nodeId` and `nodeKey`.
 

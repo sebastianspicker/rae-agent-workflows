@@ -44,6 +44,14 @@ import {
 import { redact } from "../agents/agent-provider-runtime.js";
 import { normalizeEvidenceCommand } from "../primitives/command-evidence.js";
 import { writeExclusiveFileAtomic } from "../primitives/atomic-file.js";
+import {
+  assertNoRunStateBreach,
+  changedRunState,
+  noteWrittenEvidence,
+  recordRunStateBreach,
+  runStateEvidence,
+} from "./run-state-evidence.js";
+import type { RunStateEvidence } from "./run-state-evidence.js";
 import { canonicalJson } from "./workflow-contract.js";
 import { applyWorkflowTransform } from "./workflow-transforms.js";
 import { resolveExecutionTier, resolveNodeCapabilities } from "./execution-profile.js";
@@ -490,6 +498,19 @@ Mandatory rules:
 ${outputSchemaSection(outputSchema)}`;
 }
 
+/** Says where the references of a v2.2 context are; empty when everything is inline. */
+function referenceBaseSection(context: RuntimeContext, assembledContext: unknown): string {
+  const items =
+    assembledContext && typeof assembledContext === "object" && "items" in assembledContext
+      ? assembledContext.items
+      : null;
+  if (!Array.isArray(items) || !items.some((entry) => entry?.reference?.artifact_ref)) return "";
+  return `
+Artifact reference base: ${boundedRunReferenceBase(context)}
+- Resolve every artifact_ref relative to this run directory before reading it.
+`;
+}
+
 /** Builds the exact provider prompt while preserving the legacy and v2.2 serialization contract. */
 export function providerPromptForWorkflow(
   context: RuntimeContext,
@@ -525,7 +546,7 @@ ${context.task}
 
 ${assembledContext ? "Bounded predecessor context (complete inline artifacts or immutable artifact references):" : "Typed predecessor envelopes:"}
 ${JSON.stringify(assembledContext ?? inputPayloads, null, 2)}
-
+${referenceBaseSection(context, assembledContext)}
 ${item === undefined || item === null ? "" : `Mapped item:\n${JSON.stringify(item, null, 2)}\n`}
 
 Node guidance:
@@ -877,6 +898,22 @@ function keepNoRetry(error: unknown, earlier: unknown): unknown {
   return error;
 }
 
+/** Throws a guard failure when run evidence changed while a read-only node ran. */
+function assertRunStateUnchanged(
+  context: RuntimeContext,
+  node: WorkflowNode,
+  before: RunStateEvidence,
+): void {
+  const changed = changedRunState(context.runDir, context.runId, before);
+  if (!changed.length) return;
+  recordRunStateBreach(context.runDir, node.id, changed);
+  // The baseline matches no worktree: changed run evidence cannot be trusted again.
+  throw guardFailure(
+    `run evidence changed while read-only node ${node.id} ran: ${changed.slice(0, 8).join(", ")}${changed.length > 8 ? ", …" : ""} (this cannot be undone; start a new run)`,
+    "run-state",
+  );
+}
+
 /** Throws a guard failure when a failed read-only attempt left changes behind. */
 function assertUnchangedAfterFailure(
   context: RuntimeContext,
@@ -884,8 +921,10 @@ function assertUnchangedAfterFailure(
   beforeFingerprint: string,
   ignoredBefore: Readonly<Record<string, string>>,
   cause: unknown,
+  runState: RunStateEvidence,
 ): void {
   try {
+    assertRunStateUnchanged(context, node, runState);
     assertReadOnlyNodeDidNotMutate(context, node, beforeFingerprint, ignoredBefore);
     ignoredPathFindings(context, node, ignoredBefore, beforeFingerprint);
   } catch (error) {
@@ -907,14 +946,17 @@ async function runProviderWorker(
   const beforeFingerprint = workspaceMutationFingerprint(context.workspaceRoot);
   const ignoredBefore = ignoredPathFingerprints(context.workspaceRoot, context.ignoredWalkLimits);
   if (node.access !== "write") {
+    const runState = runStateEvidence(context.runDir);
+    let result: ProviderResult;
     try {
-      const result = await runWorker(request, context.workspaceRoot, signal);
-      return { result, beforeFingerprint, ignoredBefore };
+      result = await runWorker(request, context.workspaceRoot, signal);
     } catch (error) {
       // A failed attempt may have changed files too, and a retry would take them as its baseline.
-      assertUnchangedAfterFailure(context, node, beforeFingerprint, ignoredBefore, error);
+      assertUnchangedAfterFailure(context, node, beforeFingerprint, ignoredBefore, error, runState);
       throw error;
     }
+    assertRunStateUnchanged(context, node, runState);
+    return { result, beforeFingerprint, ignoredBefore };
   }
   createRuntimeStateGuard(context.workspaceRoot, context.runId, node.id);
   let result: ProviderResult | undefined;
@@ -1173,6 +1215,9 @@ export function deterministicNode(
           context.workspaceRoot,
         );
       if (checkpoint.status === "pending") {
+        noteWrittenEvidence(
+          resolve(context.runDir, "checkpoints", `${checkpoint.checkpoint_id}.json`),
+        );
         setRunStatus(context.runId, "waiting", context.workspaceRoot, {
           waiting_checkpoint_id: checkpoint.checkpoint_id,
           stop_requested: false,
@@ -1296,6 +1341,7 @@ export async function runGraphWorkflow(
       },
       context.workspaceRoot,
     );
+  assertNoRunStateBreach(context.runDir);
   return scheduleWorkflow({
     workflow: context.workflow,
     runId: context.runId,

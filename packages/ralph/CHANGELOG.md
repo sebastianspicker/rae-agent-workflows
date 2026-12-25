@@ -14,6 +14,8 @@
 - Leave new ignored paths outside the scope out of the result instead of failing
   the story, and let a forced discard go on with a damaged baseline copy or a
   replaced parent folder.
+- Load `prd.json` when a finished story's own report exists outside the report
+  folder; `--reset-story` asks to move that report first.
 - Reject shared report paths and unsupported scope syntax, count scope failures
   towards skipping, and reject a second action or a missing option value.
 - `--discard-transaction <id>` is refused once promotion started unless

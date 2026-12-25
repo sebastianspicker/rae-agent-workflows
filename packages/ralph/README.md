@@ -136,7 +136,9 @@ access date), `44` (no report), `124` (deadline) and `125` (output limit).
 - Before each status write Ralph reads `prd.json` again and changes only that
   story's status fields, so other edits made during a run are kept. It writes
   nothing if the story itself was changed or removed.
-- Strict mode requires the path to remain under `defaults.report_dir`.
+- Strict mode requires the path to remain under `defaults.report_dir`. Without it,
+  an existing file outside that folder is refused, unless it is the recorded
+  report of a finished story. Move or delete that report before `--reset-story`.
 - `INSTRUCTIONS.md` supplies the task rules used for every story.
 - Optional `learnings.md` updates can be required after successful fixing
   stories.
