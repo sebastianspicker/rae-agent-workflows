@@ -1,5 +1,5 @@
 # Build from the repository root with locked dependencies and compiled TypeScript exports.
-FROM node:24.14.1-bookworm-slim@sha256:b506e7321f176aae77317f99d67a24b272c1f09f1d10f1761f2773447d8da26c AS build
+FROM node:26.15.1-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS build
 WORKDIR /opt/rae
 COPY . .
 RUN ["npm", "ci", "--ignore-scripts"]
@@ -8,7 +8,7 @@ RUN ["npm", "run", "build", "--workspace", "@rae/dev-tools-shared"]
 RUN ["npm", "run", "build", "--workspace", "packages/dev-tools/trace-collector"]
 RUN ["npm", "prune", "--omit=dev", "--ignore-scripts"]
 
-FROM node:24.14.1-bookworm-slim@sha256:b506e7321f176aae77317f99d67a24b272c1f09f1d10f1761f2773447d8da26c
+FROM node:26.15.1-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214
 WORKDIR /opt/rae/packages/dev-tools/trace-collector
 COPY --from=build /opt/rae/node_modules/ /opt/rae/node_modules/
 COPY --from=build /opt/rae/packages/dev-tools/shared/dist/ /opt/rae/packages/dev-tools/shared/dist/
